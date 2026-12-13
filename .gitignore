@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+dist/
+dist-ssr/
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# Local databases & runtime files
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+
+# OS & editor files
+.DS_Store
+*.log
+.vscode/
+.idea/
+coverage/

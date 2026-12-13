@@ -1,0 +1,122 @@
+import { Activity, CheckCircle2, Clock, RefreshCw, Timer } from "lucide-react";
+
+import {
+  formatDurationMs,
+  formatLocalResetTime,
+  formatRelativeAge,
+} from "../lib/countdown";
+import { formatWindowKind, selectNextUpcomingReset } from "../lib/status";
+import type { AccountDashboardView, DashboardSummary } from "../types/quota";
+
+interface SummaryBarProps {
+  summary: DashboardSummary;
+  accounts: AccountDashboardView[];
+  nowMs: number;
+}
+
+export function SummaryBar({ summary, accounts, nowMs }: SummaryBarProps) {
+  const nextReset =
+    selectNextUpcomingReset(accounts, nowMs) ?? summary.next_upcoming_reset;
+
+  const nextResetDiffMs = nextReset
+    ? Date.parse(nextReset.reset_at_utc) - nowMs
+    : null;
+  const nextResetCountdown =
+    nextResetDiffMs !== null && nextResetDiffMs > 0
+      ? formatDurationMs(nextResetDiffMs)
+      : nextReset
+        ? "Resetting…"
+        : "None";
+
+  const nextResetLocal = nextReset
+    ? formatLocalResetTime(nextReset.reset_at_utc)
+    : null;
+
+  return (
+    <section
+      aria-label="Quota summary"
+      className="grid grid-cols-2 gap-3 lg:grid-cols-5"
+    >
+      <div className="rounded-xl border border-zinc-200/80 bg-white p-3.5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900/70">
+        <div className="flex items-center justify-between text-xs font-medium text-zinc-500 dark:text-zinc-400">
+          <span>Monitored</span>
+          <Activity className="h-3.5 w-3.5 text-sky-500" />
+        </div>
+        <div className="mt-2 font-mono text-2xl font-semibold tabular-nums text-zinc-900 dark:text-zinc-50">
+          {summary.monitored_accounts}
+          <span className="ml-1 text-xs font-normal text-zinc-400">
+            / {summary.total_accounts} total
+          </span>
+        </div>
+      </div>
+
+      <div className="rounded-xl border border-zinc-200/80 bg-white p-3.5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900/70">
+        <div className="flex items-center justify-between text-xs font-medium text-zinc-500 dark:text-zinc-400">
+          <span>Available</span>
+          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+        </div>
+        <div className="mt-2 font-mono text-2xl font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+          {summary.available_accounts}
+          {summary.near_limit_accounts > 0 && (
+            <span className="ml-1.5 text-xs font-normal text-amber-600 dark:text-amber-400">
+              ({summary.near_limit_accounts} near limit)
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div className="rounded-xl border border-zinc-200/80 bg-white p-3.5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900/70">
+        <div className="flex items-center justify-between text-xs font-medium text-zinc-500 dark:text-zinc-400">
+          <span>Waiting for reset</span>
+          <Timer className="h-3.5 w-3.5 text-rose-500" />
+        </div>
+        <div className="mt-2 font-mono text-2xl font-semibold tabular-nums text-rose-600 dark:text-rose-400">
+          {summary.waiting_for_reset_accounts}
+          {summary.stale_or_unavailable_accounts > 0 && (
+            <span className="ml-1.5 text-xs font-normal text-zinc-500 dark:text-zinc-400">
+              · {summary.stale_or_unavailable_accounts} stale/off
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div className="rounded-xl border border-zinc-200/80 bg-white p-3.5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900/70">
+        <div className="flex items-center justify-between text-xs font-medium text-zinc-500 dark:text-zinc-400">
+          <span>Next upcoming reset</span>
+          <Clock className="h-3.5 w-3.5 text-sky-500" />
+        </div>
+        <div className="mt-1.5 font-mono text-lg font-semibold tabular-nums text-zinc-900 dark:text-zinc-50">
+          {nextResetCountdown}
+        </div>
+        {nextReset ? (
+          <div className="mt-0.5 truncate text-[11px] text-zinc-500 dark:text-zinc-400">
+            {nextReset.account_name} · {nextReset.model_group} (
+            {formatWindowKind(nextReset.window_kind)})
+            {nextResetLocal ? ` · ${nextResetLocal}` : ""}
+          </div>
+        ) : (
+          <div className="mt-0.5 text-[11px] text-zinc-400">
+            No active reset timers
+          </div>
+        )}
+      </div>
+
+      <div className="col-span-2 rounded-xl border border-zinc-200/80 bg-white p-3.5 shadow-xs lg:col-span-1 dark:border-zinc-800 dark:bg-zinc-900/70">
+        <div className="flex items-center justify-between text-xs font-medium text-zinc-500 dark:text-zinc-400">
+          <span>Last sync</span>
+          <RefreshCw
+            className={`h-3.5 w-3.5 text-zinc-400 ${summary.is_polling ? "animate-spin text-sky-500" : ""}`}
+          />
+        </div>
+        <div className="mt-1.5 font-mono text-lg font-semibold tabular-nums text-zinc-900 dark:text-zinc-50">
+          {formatRelativeAge(summary.last_successful_sync_utc, nowMs)}
+        </div>
+        <div className="mt-0.5 truncate text-[11px] text-zinc-500 dark:text-zinc-400">
+          {summary.active_cli_version
+            ? `agy v${summary.active_cli_version}`
+            : "Waiting for CLI"}
+        </div>
+      </div>
+    </section>
+  );
+}

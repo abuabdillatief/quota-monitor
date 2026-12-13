@@ -1,0 +1,667 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+
+use quota_monitor_lib::domain::models::{
+    AccountInput, AccountStatus, AppSettings, QuotaSnapshot, RuntimePollStatus,
+};
+use quota_monitor_lib::domain::quota_engine::{
+    build_dashboard_state, classify_group_snapshot, evaluate_notifications,
+};
+use quota_monitor_lib::providers::agy::{
+    parse_login_status_email, parse_usage_json, validate_binary_path, AgyAdapter,
+};
+use quota_monitor_lib::providers::runner::{
+    CommandOutput, CommandRunner, RunnerError, TokioCommandRunner,
+};
+use quota_monitor_lib::providers::{AdapterError, ProviderAdapter, ProviderRegistry};
+use quota_monitor_lib::scheduler::{compute_backoff_secs, MonitorCore, MAX_BACKOFF_SECS};
+use quota_monitor_lib::storage::sqlite::Database;
+
+/// Exact agy 1.5.30 usage --json fixture (including omitted reset_time & description at 100%).
+const AGY_1_5_30_FIXTURE: &str = r#"{
+  "conversation_id": "",
+  "status": "SUCCESS",
+  "response": "Gemini Models\tWeekly Limit Remaining\t93%\t2026-12-20T06:55:55Z\nGemini Models\tFive Hour Limit Remaining\t75%\t2026-12-13T11:55:55Z\nClaude and GPT models\tWeekly Limit Remaining\t100%\t\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t\n",
+  "duration_seconds": 0,
+  "num_turns": 0,
+  "usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "thinking_tokens": 0,
+    "cache_read_tokens": 0,
+    "total_tokens": 0
+  },
+  "command": {
+    "name": "usage",
+    "data": {
+      "description": "Within each group, models share a weekly limit and a 5-hour limit.",
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+          "buckets": [
+            {
+              "id": "gemini-weekly",
+              "name": "Weekly Limit Remaining",
+              "description": "You have used some of your weekly limit.",
+              "window": "weekly",
+              "remaining_fraction": 0.9273398518562317,
+              "reset_time": "2026-12-20T06:55:55Z"
+            },
+            {
+              "id": "gemini-5h",
+              "name": "Five Hour Limit Remaining",
+              "description": "You have used some of your 5-hour limit.",
+              "window": "5h",
+              "remaining_fraction": 0.7512457370758057,
+              "reset_time": "2026-12-13T11:55:55Z"
+            }
+          ]
+        },
+        {
+          "name": "Claude and GPT models",
+          "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+          "buckets": [
+            {
+              "id": "3p-weekly",
+              "name": "Weekly Limit Remaining",
+              "window": "weekly",
+              "remaining_fraction": 1
+            },
+            {
+              "id": "3p-5h",
+              "name": "Five Hour Limit Remaining",
+              "window": "5h",
+              "remaining_fraction": 1
+            }
+          ]
+        }
+      ]
+    }
+  }
+}"#;
+
+const AGY_EXHAUSTED_FIXTURE: &str = r#"{
+  "conversation_id": "",
+  "status": "SUCCESS",
+  "num_turns": 0,
+  "command": {
+    "name": "usage",
+    "data": {
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "buckets": [
+            {
+              "id": "gemini-weekly",
+              "name": "Weekly Limit Remaining",
+              "window": "weekly",
+              "remaining_fraction": 0.45,
+              "reset_time": "2026-12-20T06:55:55Z"
+            },
+            {
+              "id": "gemini-5h",
+              "name": "Five Hour Limit Remaining",
+              "window": "5h",
+              "remaining_fraction": 0.0,
+              "reset_time": "2026-12-13T14:00:00Z"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}"#;
+
+struct MockRunner {
+    responses: Mutex<VecDeque<Result<CommandOutput, RunnerError>>>,
+    invocations: Mutex<Vec<(String, Vec<String>)>>,
+}
+
+impl MockRunner {
+    fn new(responses: Vec<Result<CommandOutput, RunnerError>>) -> Self {
+        Self {
+            responses: Mutex::new(responses.into()),
+            invocations: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn invocations(&self) -> Vec<(String, Vec<String>)> {
+        self.invocations.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl CommandRunner for MockRunner {
+    async fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        _timeout: Duration,
+        _max_output_bytes: usize,
+    ) -> Result<CommandOutput, RunnerError> {
+        self.invocations.lock().unwrap().push((
+            program.to_string(),
+            args.iter().map(|s| s.to_string()).collect(),
+        ));
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("MockRunner ran out of scripted responses")
+    }
+}
+
+fn ok_out(stdout: &str) -> Result<CommandOutput, RunnerError> {
+    Ok(CommandOutput {
+        exit_code: 0,
+        stdout: stdout.to_string(),
+        stderr: String::new(),
+    })
+}
+
+#[test]
+fn parses_exact_agy_1_5_30_schema_with_omitted_reset_time_at_100_pct() {
+    let groups = parse_usage_json(AGY_1_5_30_FIXTURE).expect("valid agy 1.5.30 json");
+    assert_eq!(groups.len(), 2);
+
+    let gemini = &groups[0];
+    assert_eq!(gemini.group_name, "Gemini Models");
+    assert_eq!(gemini.buckets.len(), 2);
+    assert_eq!(
+        gemini.buckets[0].reset_time_utc.as_deref(),
+        Some("2026-12-20T06:55:55Z")
+    );
+    assert!((gemini.buckets[1].remaining_fraction - 0.7512457370758057).abs() < 1e-9);
+    assert!(!gemini.buckets[1].reset_time_is_estimated);
+
+    let third_party = &groups[1];
+    assert_eq!(third_party.group_name, "Claude and GPT models");
+    assert_eq!(third_party.buckets[0].remaining_fraction, 1.0);
+    assert_eq!(third_party.buckets[0].reset_time_utc, None);
+    assert_eq!(third_party.buckets[1].reset_time_utc, None);
+}
+
+#[test]
+fn parses_login_status_email_case_insensitively() {
+    assert_eq!(
+        parse_login_status_email("Signed in as Alice.Dev@Example.com (Google OAuth)."),
+        Some("alice.dev@example.com".to_string())
+    );
+    assert_eq!(parse_login_status_email("Not signed in."), None);
+}
+
+#[tokio::test]
+async fn bracketed_identity_mismatch_discards_snapshot_and_leaves_sqlite_untouched() {
+    let runner = Arc::new(MockRunner::new(vec![
+        ok_out("Signed in as account-a@example.com (Google OAuth).\n"),
+        ok_out(AGY_1_5_30_FIXTURE),
+        ok_out("Signed in as account-b@example.com (Google OAuth).\n"),
+    ]));
+    let adapter = Arc::new(AgyAdapter::new(runner.clone(), Some("/usr/local/bin/agy".into())));
+
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let mut registry = ProviderRegistry::new();
+    registry.register(adapter.clone());
+    let core = MonitorCore::new(db.clone(), Arc::new(registry));
+
+    let outcome = core.poll_once().await.expect("poll_once returns outcome");
+    assert!(outcome
+        .state
+        .summary
+        .last_poll_error
+        .as_deref()
+        .unwrap_or("")
+        .contains("Account changed during poll"));
+    assert_eq!(db.count_snapshots().unwrap(), 0);
+    assert_eq!(db.list_accounts().unwrap().len(), 0);
+
+    // Also assert direct adapter error type
+    let runner2 = Arc::new(MockRunner::new(vec![
+        ok_out("Signed in as a@example.com (Google OAuth)."),
+        ok_out(AGY_1_5_30_FIXTURE),
+        ok_out("Signed in as b@example.com (Google OAuth)."),
+    ]));
+    let adapter2 = AgyAdapter::new(runner2, Some("/usr/local/bin/agy".into()));
+    let err = adapter2.poll_active(None).await.unwrap_err();
+    assert_eq!(
+        err,
+        AdapterError::IdentityMismatch {
+            before: "a@example.com".to_string(),
+            after: "b@example.com".to_string(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn multiple_accounts_switching_keeps_independent_groups_and_marks_previous_inactive() {
+    let runner = Arc::new(MockRunner::new(vec![
+        // Poll 1: account A
+        ok_out("Signed in as alpha@example.com (Google OAuth)."),
+        ok_out(AGY_1_5_30_FIXTURE),
+        ok_out("Signed in as alpha@example.com (Google OAuth)."),
+        ok_out("1.5.30\n"),
+        // Poll 2: user switched to account B (version cached)
+        ok_out("Signed in as beta@example.com (Google OAuth)."),
+        ok_out(AGY_EXHAUSTED_FIXTURE),
+        ok_out("Signed in as beta@example.com (Google OAuth)."),
+    ]));
+    let adapter = Arc::new(AgyAdapter::new(runner.clone(), Some("/usr/local/bin/agy".into())));
+
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let mut registry = ProviderRegistry::new();
+    registry.register(adapter);
+    let core = MonitorCore::new(db.clone(), Arc::new(registry));
+
+    core.poll_once().await.unwrap();
+    core.poll_once().await.unwrap();
+
+    let accounts = db.list_accounts().unwrap();
+    assert_eq!(accounts.len(), 2);
+
+    let alpha = accounts
+        .iter()
+        .find(|a| a.verified_account_id == "alpha@example.com")
+        .unwrap();
+    let beta = accounts
+        .iter()
+        .find(|a| a.verified_account_id == "beta@example.com")
+        .unwrap();
+
+    assert!(!alpha.is_currently_active);
+    assert!(beta.is_currently_active);
+
+    // Alpha retains its 2 independent model groups; Beta has 1 model group
+    let (alpha_snaps, _) = db
+        .latest_and_previous_snapshots_for_account(&alpha.id)
+        .unwrap();
+    assert_eq!(alpha_snaps.len(), 2);
+
+    let (beta_snaps, _) = db
+        .latest_and_previous_snapshots_for_account(&beta.id)
+        .unwrap();
+    assert_eq!(beta_snaps.len(), 1);
+    assert_eq!(beta_snaps[0].five_hour_remaining_pct, Some(0.0));
+
+    // Security invariant: ONLY allowed read-only CLI commands were ever executed
+    for (_, args) in runner.invocations() {
+        let allowed = args == vec!["--version"]
+            || args == vec!["login", "--status"]
+            || args == vec!["usage", "--json"];
+        assert!(
+            allowed,
+            "Security violation: unexpected CLI args executed: {:?}",
+            args
+        );
+    }
+}
+
+#[tokio::test]
+async fn handles_cli_errors_signed_out_missing_timeout_malformed_and_oversized() {
+    // 1. Signed out (exit 1)
+    let r_signed_out = Arc::new(MockRunner::new(vec![Ok(CommandOutput {
+        exit_code: 1,
+        stdout: String::new(),
+        stderr: "Not signed in".to_string(),
+    })]));
+    let a1 = AgyAdapter::new(r_signed_out, Some("/usr/local/bin/agy".into()));
+    assert_eq!(a1.poll_active(None).await.unwrap_err(), AdapterError::SignedOut);
+
+    // 2. Binary missing
+    let r_missing = Arc::new(MockRunner::new(vec![Err(RunnerError::BinaryNotFound(
+        "/missing/agy".to_string(),
+    ))]));
+    let a2 = AgyAdapter::new(r_missing, Some("/missing/agy".into()));
+    assert!(matches!(
+        a2.poll_active(None).await.unwrap_err(),
+        AdapterError::BinaryNotFound(_)
+    ));
+
+    // 3. Timeout
+    let r_timeout = Arc::new(MockRunner::new(vec![Err(RunnerError::Timeout(
+        Duration::from_secs(5),
+    ))]));
+    let a3 = AgyAdapter::new(r_timeout, Some("/usr/local/bin/agy".into()));
+    assert_eq!(a3.poll_active(None).await.unwrap_err(), AdapterError::Timeout);
+
+    // 4. Oversized output
+    let r_big = Arc::new(MockRunner::new(vec![
+        ok_out("Signed in as a@example.com (Google OAuth)."),
+        Err(RunnerError::OutputLimitExceeded(256 * 1024)),
+    ]));
+    let a4 = AgyAdapter::new(r_big, Some("/usr/local/bin/agy".into()));
+    assert_eq!(
+        a4.poll_active(None).await.unwrap_err(),
+        AdapterError::OutputTooLarge
+    );
+
+    // 5. Malformed JSON
+    let r_bad_json = Arc::new(MockRunner::new(vec![
+        ok_out("Signed in as a@example.com (Google OAuth)."),
+        ok_out("{not valid json"),
+    ]));
+    let a5 = AgyAdapter::new(r_bad_json, Some("/usr/local/bin/agy".into()));
+    assert!(matches!(
+        a5.poll_active(None).await.unwrap_err(),
+        AdapterError::ParseError(_)
+    ));
+
+    // 6. Safety check: reject if num_turns != 0
+    let bad_turns = r#"{"status":"SUCCESS","num_turns":1,"command":{"name":"usage","data":{"groups":[]}}}"#;
+    assert!(parse_usage_json(bad_turns).is_err());
+}
+
+#[test]
+fn inactive_account_with_elapsed_reset_marks_stale_and_never_fabricates_100_pct() {
+    let now = DateTime::parse_from_rfc3339("2026-12-13T12:30:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    let snap = QuotaSnapshot {
+        id: 1,
+        account_id: "acct-1".to_string(),
+        provider_id: "agy".to_string(),
+        model_group: "Gemini Models".to_string(),
+        model_group_description: None,
+        five_hour_remaining_pct: Some(0.0),
+        five_hour_reset_at_utc: Some("2026-12-13T12:00:00Z".to_string()), // 30m ago
+        weekly_remaining_pct: Some(60.0),
+        weekly_reset_at_utc: Some("2026-12-20T06:55:55Z".to_string()),
+        collected_at_utc: "2026-12-13T11:55:00Z".to_string(),
+        data_source: "agy-cli".to_string(),
+        data_source_version: Some("1.5.30".to_string()),
+    };
+
+    let gv = classify_group_snapshot(&snap, false, 300, now);
+    assert_eq!(gv.status, AccountStatus::Stale);
+    assert!(gv.five_hour_reset_elapsed);
+    assert!(!gv.weekly_reset_elapsed);
+    // Crucial: never fabricate 100%
+    assert_eq!(gv.five_hour_remaining_pct, Some(0.0));
+}
+
+#[test]
+fn exponential_backoff_caps_at_15_minutes_and_resets_at_zero_errors() {
+    assert_eq!(compute_backoff_secs(60, 0), 60);
+    assert_eq!(compute_backoff_secs(60, 1), 120);
+    assert_eq!(compute_backoff_secs(60, 2), 240);
+    assert_eq!(compute_backoff_secs(60, 3), 480);
+    assert_eq!(compute_backoff_secs(60, 4), MAX_BACKOFF_SECS);
+    assert_eq!(compute_backoff_secs(60, 10), MAX_BACKOFF_SECS);
+}
+
+#[test]
+fn notification_transitions_cover_all_6_events_and_deduplicate_in_sqlite() {
+    let db = Database::open_in_memory().unwrap();
+    let now = DateTime::parse_from_rfc3339("2026-12-13T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let settings = AppSettings::default();
+
+    let mut account = db
+        .upsert_account(AccountInput {
+            id: None,
+            provider_id: "agy".to_string(),
+            display_name: "Personal Pro".to_string(),
+            verified_account_id: "me@example.com".to_string(),
+            email: Some("me@example.com".to_string()),
+            profile_ref: None,
+            monitoring_enabled: true,
+            notify_on_5h_reset: true,
+            notify_on_weekly_reset: true,
+            notify_on_available: true,
+            notify_on_low_quota: true,
+            notify_on_monitoring_error: true,
+            notify_on_stale: true,
+        })
+        .unwrap();
+    account.is_currently_active = true;
+    account.last_error = Some("Temporary timeout".to_string());
+
+    // Transition: previous was exhausted (0% 5h, 15% weekly), current reset 5h to 100%, weekly to 100%
+    let prev = QuotaSnapshot {
+        id: 1,
+        account_id: account.id.clone(),
+        provider_id: "agy".to_string(),
+        model_group: "Gemini Models".to_string(),
+        model_group_description: None,
+        five_hour_remaining_pct: Some(0.0),
+        five_hour_reset_at_utc: Some("2026-12-13T11:55:00Z".to_string()),
+        weekly_remaining_pct: Some(15.0),
+        weekly_reset_at_utc: Some("2026-12-13T11:55:00Z".to_string()),
+        collected_at_utc: "2026-12-13T11:50:00Z".to_string(),
+        data_source: "agy-cli".to_string(),
+        data_source_version: Some("1.5.30".to_string()),
+    };
+    let curr = QuotaSnapshot {
+        id: 2,
+        account_id: account.id.clone(),
+        provider_id: "agy".to_string(),
+        model_group: "Gemini Models".to_string(),
+        model_group_description: None,
+        five_hour_remaining_pct: Some(100.0),
+        five_hour_reset_at_utc: None,
+        weekly_remaining_pct: Some(100.0),
+        weekly_reset_at_utc: None,
+        collected_at_utc: "2026-12-13T11:59:30Z".to_string(),
+        data_source: "agy-cli".to_string(),
+        data_source_version: Some("1.5.30".to_string()),
+    };
+
+    let mut prev_map = HashMap::new();
+    prev_map.insert("Gemini Models".to_string(), prev);
+    let gv = classify_group_snapshot(&curr, true, 300, now);
+
+    let triggers = evaluate_notifications(
+        &account,
+        &prev_map,
+        &[curr],
+        &[gv],
+        AccountStatus::Stale,
+        &settings,
+        now,
+    );
+
+    let types: Vec<&str> = triggers.iter().map(|t| t.event_type.as_str()).collect();
+    assert!(types.contains(&"reset_5h"));
+    assert!(types.contains(&"reset_weekly"));
+    assert!(types.contains(&"available"));
+    assert!(types.contains(&"error"));
+    assert!(types.contains(&"stale"));
+
+    // Deduplication in SQLite
+    for trig in &triggers {
+        assert!(db
+            .record_notification_fired(&trig.account_id, &trig.event_type, &trig.dedupe_key, now)
+            .unwrap());
+        assert!(!db
+            .record_notification_fired(&trig.account_id, &trig.event_type, &trig.dedupe_key, now)
+            .unwrap());
+    }
+
+    // Also test low_quota (<20%) crossing
+    let prev_ok = QuotaSnapshot {
+        id: 3,
+        account_id: account.id.clone(),
+        provider_id: "agy".to_string(),
+        model_group: "Claude and GPT models".to_string(),
+        model_group_description: None,
+        five_hour_remaining_pct: Some(30.0),
+        five_hour_reset_at_utc: Some("2026-12-13T15:00:00Z".to_string()),
+        weekly_remaining_pct: Some(80.0),
+        weekly_reset_at_utc: Some("2026-12-20T06:00:00Z".to_string()),
+        collected_at_utc: "2026-12-13T11:55:00Z".to_string(),
+        data_source: "agy-cli".to_string(),
+        data_source_version: Some("1.5.30".to_string()),
+    };
+    let curr_low = QuotaSnapshot {
+        id: 4,
+        five_hour_remaining_pct: Some(14.0),
+        collected_at_utc: "2026-12-13T11:59:30Z".to_string(),
+        ..prev_ok.clone()
+    };
+    let mut prev_low_map = HashMap::new();
+    prev_low_map.insert("Claude and GPT models".to_string(), prev_ok);
+    let gv_low = classify_group_snapshot(&curr_low, true, 300, now);
+    let low_triggers = evaluate_notifications(
+        &account,
+        &prev_low_map,
+        &[curr_low],
+        &[gv_low],
+        AccountStatus::NearLimit,
+        &settings,
+        now,
+    );
+    assert!(low_triggers.iter().any(|t| t.event_type == "low_quota"));
+}
+
+#[test]
+fn sqlite_persistence_cascade_delete_and_30_day_retention_pruning() {
+    let db = Database::open_in_memory().unwrap();
+    let now = Utc::now();
+
+    let report_old = quota_monitor_lib::domain::models::VerifiedUsageReport {
+        provider_id: "agy".to_string(),
+        verified_account_id: "prune@example.com".to_string(),
+        email: Some("prune@example.com".to_string()),
+        profile_ref: None,
+        cli_version: Some("1.5.30".to_string()),
+        collected_at_utc: (now - ChronoDuration::days(45)).to_rfc3339(),
+        groups: parse_usage_json(AGY_1_5_30_FIXTURE).unwrap(),
+    };
+    let report_recent = quota_monitor_lib::domain::models::VerifiedUsageReport {
+        collected_at_utc: (now - ChronoDuration::days(2)).to_rfc3339(),
+        ..report_old.clone()
+    };
+
+    let acct = db.record_verified_poll(&report_old).unwrap();
+    db.record_verified_poll(&report_recent).unwrap();
+    assert_eq!(db.count_snapshots().unwrap(), 4);
+
+    let deleted = db.prune_old_snapshots(30, now).unwrap();
+    assert_eq!(deleted, 2);
+    assert_eq!(db.count_snapshots().unwrap(), 2);
+
+    // Deleting account cascades to snapshots
+    db.delete_account(&acct.id).unwrap();
+    assert_eq!(db.count_snapshots().unwrap(), 0);
+}
+
+#[test]
+fn security_invariants_no_credential_columns_and_path_validation() {
+    let db = Database::open_in_memory().unwrap();
+    let forbidden_terms = [
+        "token",
+        "cookie",
+        "password",
+        "secret",
+        "credential",
+        "refresh",
+        "keychain",
+        "oauth",
+        "api_key",
+    ];
+    for table in [
+        "accounts",
+        "quota_snapshots",
+        "settings",
+        "notification_events",
+    ] {
+        let cols = db.list_table_columns(table).unwrap();
+        for col in cols {
+            let lower = col.to_lowercase();
+            for term in forbidden_terms {
+                assert!(
+                    !lower.contains(term),
+                    "Security violation: column `{}.{}` contains forbidden term `{}`",
+                    table,
+                    col,
+                    term
+                );
+            }
+        }
+    }
+
+    assert!(validate_binary_path("/Users/macmini/.local/bin/agy").is_ok());
+    assert!(validate_binary_path("/usr/bin/agy; rm -rf /").is_err());
+    assert!(validate_binary_path("/usr/bin/agy | cat").is_err());
+    assert!(validate_binary_path("$(whoami)").is_err());
+    assert!(validate_binary_path("   ").is_err());
+}
+
+#[test]
+fn dashboard_state_summary_picks_earliest_future_reset() {
+    let now = DateTime::parse_from_rfc3339("2026-12-13T11:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let db = Database::open_in_memory().unwrap();
+    let report = quota_monitor_lib::domain::models::VerifiedUsageReport {
+        provider_id: "agy".to_string(),
+        verified_account_id: "user@example.com".to_string(),
+        email: Some("user@example.com".to_string()),
+        profile_ref: None,
+        cli_version: Some("1.5.30".to_string()),
+        collected_at_utc: now.to_rfc3339(),
+        groups: parse_usage_json(AGY_1_5_30_FIXTURE).unwrap(),
+    };
+    let acct = db.record_verified_poll(&report).unwrap();
+    let (latest, _) = db.latest_and_previous_snapshots_for_account(&acct.id).unwrap();
+    let mut map = HashMap::new();
+    map.insert(acct.id.clone(), latest);
+
+    let state = build_dashboard_state(
+        vec![acct],
+        &map,
+        vec![],
+        &AppSettings::default(),
+        &RuntimePollStatus::default(),
+        now,
+    );
+
+    assert_eq!(state.summary.total_accounts, 1);
+    assert_eq!(state.summary.available_accounts, 1);
+    let next = state
+        .summary
+        .next_upcoming_reset
+        .expect("should select earliest future reset");
+    assert_eq!(next.reset_at_utc, "2026-12-13T11:55:55Z");
+    assert_eq!(next.model_group, "Gemini Models");
+}
+
+/// Live read-only smoke test against the real local `agy` binary.
+/// Explicitly ignored in default `cargo test`; run with:
+/// `cargo test --test quota_monitor_tests live_agy_cli_read_only_poll -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn live_agy_cli_read_only_poll() {
+    let runner = Arc::new(TokioCommandRunner);
+    let adapter = AgyAdapter::new(runner, None);
+
+    let version = adapter
+        .check_available()
+        .await
+        .expect("local agy --version should succeed");
+    println!("Verified local agy version: {version}");
+
+    let report = adapter
+        .poll_active(None)
+        .await
+        .expect("local read-only agy poll should succeed");
+
+    assert_eq!(report.provider_id, "agy");
+    assert!(!report.verified_account_id.is_empty());
+    assert!(!report.groups.is_empty());
+    println!(
+        "Live poll verified: account={}, groups={}, cli_version={:?}",
+        report.verified_account_id,
+        report.groups.len(),
+        report.cli_version
+    );
+    for g in &report.groups {
+        println!("  Group: {} ({} buckets)", g.group_name, g.buckets.len());
+    }
+}
