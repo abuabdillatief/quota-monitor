@@ -411,7 +411,7 @@ impl LoginSessionManager {
                     "--restart",
                     "unless-stopped",
                     "--memory",
-                    "256m",
+                    "768m",
                     "-v",
                     &mount_arg,
                     "-l",

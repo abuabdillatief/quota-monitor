@@ -2,9 +2,11 @@ FROM ubuntu:24.04
 RUN apt-get update \
   && apt-get install -y --no-install-recommends curl ca-certificates \
   && rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_INSTALL_DIR=/usr/local/bin sh \
-  && if [ ! -e /usr/local/bin/codex ] && [ -e /root/.local/bin/codex ]; then ln -sf /root/.local/bin/codex /usr/local/bin/codex; fi \
-  && mkdir -p /var/lib/codex
+RUN curl -fsSL --retry 3 https://chatgpt.com/codex/install.sh -o /tmp/codex-install.sh \
+  && CODEX_INSTALL_DIR=/usr/local/bin sh /tmp/codex-install.sh \
+  && rm -f /tmp/codex-install.sh \
+  && mkdir -p /var/lib/codex \
+  && /usr/local/bin/codex --version
 ENV CODEX_HOME="/var/lib/codex"
 ENV PATH="/usr/local/bin:/root/.local/bin:${PATH}"
 CMD ["sleep", "infinity"]

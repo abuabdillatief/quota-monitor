@@ -14,8 +14,10 @@ use crate::domain::models::{
 use crate::providers::runner::{CommandRunner, MAX_CLI_OUTPUT_BYTES};
 use crate::providers::{AdapterError, ProviderAdapter};
 
-const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
-const USAGE_TIMEOUT: Duration = Duration::from_secs(20);
+const HOST_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+const HOST_USAGE_TIMEOUT: Duration = Duration::from_secs(20);
+const DOCKER_STATUS_TIMEOUT: Duration = Duration::from_secs(15);
+const DOCKER_USAGE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Deserialize)]
 struct AgyUsageEnvelope {
@@ -153,8 +155,13 @@ impl<R: CommandRunner> AgyAdapter<R> {
         &self,
         container_name: Option<&str>,
     ) -> Result<String, AdapterError> {
+        let timeout = if container_name.is_some() {
+            DOCKER_STATUS_TIMEOUT
+        } else {
+            HOST_STATUS_TIMEOUT
+        };
         let output = self
-            .run_agy_command(container_name, &["login", "--status"], STATUS_TIMEOUT)
+            .run_agy_command(container_name, &["login", "--status"], timeout)
             .await?;
 
         if output.exit_code != 0 {
@@ -187,8 +194,13 @@ impl<R: CommandRunner> AgyAdapter<R> {
                 }
             }
         }
+        let timeout = if container_name.is_some() {
+            DOCKER_STATUS_TIMEOUT
+        } else {
+            HOST_STATUS_TIMEOUT
+        };
         let ver = match self
-            .run_agy_command(container_name, &["--version"], STATUS_TIMEOUT)
+            .run_agy_command(container_name, &["--version"], timeout)
             .await
         {
             Ok(out) if out.exit_code == 0 => parse_version(&out.stdout),
@@ -366,7 +378,7 @@ impl<R: CommandRunner + 'static> ProviderAdapter for AgyAdapter<R> {
         let binary = self.resolve_binary_path()?;
         let out = self
             .runner
-            .run(&binary, &["--version"], STATUS_TIMEOUT, MAX_CLI_OUTPUT_BYTES)
+            .run(&binary, &["--version"], HOST_STATUS_TIMEOUT, MAX_CLI_OUTPUT_BYTES)
             .await?;
         if out.exit_code != 0 {
             return Err(AdapterError::CommandFailed {
@@ -399,8 +411,13 @@ impl<R: CommandRunner + 'static> ProviderAdapter for AgyAdapter<R> {
         let email_before = self.read_login_status_email(container_ref).await?;
 
         // Step 2: Read-only quota query (zero AI turns, zero tokens)
+        let usage_timeout = if container_ref.is_some() {
+            DOCKER_USAGE_TIMEOUT
+        } else {
+            HOST_USAGE_TIMEOUT
+        };
         let usage_out = self
-            .run_agy_command(container_ref, &["usage", "--json"], USAGE_TIMEOUT)
+            .run_agy_command(container_ref, &["usage", "--json"], usage_timeout)
             .await?;
         if usage_out.exit_code != 0 {
             let msg = first_non_empty(&usage_out.stderr, &usage_out.stdout);

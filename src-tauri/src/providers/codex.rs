@@ -17,8 +17,10 @@ use crate::providers::agy::{parse_version, validate_binary_path};
 use crate::providers::runner::{CommandRunner, MAX_CLI_OUTPUT_BYTES};
 use crate::providers::{AdapterError, ProviderAdapter};
 
-const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
-const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const HOST_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+const HOST_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const DOCKER_VERSION_TIMEOUT: Duration = Duration::from_secs(15);
+const DOCKER_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub const CODEX_RPC_PAYLOAD: &str = concat!(
     r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"quota-monitor","version":"0.1.0"}}}"#,
@@ -404,7 +406,12 @@ impl<R: CommandRunner> CodexAdapter<R> {
             None => {
                 let binary = self.resolve_binary_path().ok()?;
                 self.runner
-                    .run(&binary, &["--version"], VERSION_TIMEOUT, MAX_CLI_OUTPUT_BYTES)
+                    .run(
+                        &binary,
+                        &["--version"],
+                        HOST_VERSION_TIMEOUT,
+                        MAX_CLI_OUTPUT_BYTES,
+                    )
                     .await
                     .ok()?
             }
@@ -414,7 +421,7 @@ impl<R: CommandRunner> CodexAdapter<R> {
                     .run(
                         &docker_bin,
                         &["exec", container, "codex", "--version"],
-                        VERSION_TIMEOUT,
+                        DOCKER_VERSION_TIMEOUT,
                         MAX_CLI_OUTPUT_BYTES,
                     )
                     .await
@@ -459,7 +466,12 @@ impl<R: CommandRunner + 'static> ProviderAdapter for CodexAdapter<R> {
         let binary = self.resolve_binary_path()?;
         let out = self
             .runner
-            .run(&binary, &["--version"], VERSION_TIMEOUT, MAX_CLI_OUTPUT_BYTES)
+            .run(
+                &binary,
+                &["--version"],
+                HOST_VERSION_TIMEOUT,
+                MAX_CLI_OUTPUT_BYTES,
+            )
             .await?;
         if out.exit_code != 0 {
             return Err(AdapterError::CommandFailed {
@@ -497,7 +509,7 @@ impl<R: CommandRunner + 'static> ProviderAdapter for CodexAdapter<R> {
                         &["app-server", "--stdio"],
                         CODEX_RPC_PAYLOAD,
                         has_required_codex_responses,
-                        RPC_TIMEOUT,
+                        HOST_RPC_TIMEOUT,
                         MAX_CLI_OUTPUT_BYTES,
                     )
                     .await?
@@ -510,7 +522,7 @@ impl<R: CommandRunner + 'static> ProviderAdapter for CodexAdapter<R> {
                         &["exec", "-i", container, "codex", "app-server", "--stdio"],
                         CODEX_RPC_PAYLOAD,
                         has_required_codex_responses,
-                        RPC_TIMEOUT,
+                        DOCKER_RPC_TIMEOUT,
                         MAX_CLI_OUTPUT_BYTES,
                     )
                     .await?
