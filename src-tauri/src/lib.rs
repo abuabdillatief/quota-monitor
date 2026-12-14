@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod docker;
 pub mod domain;
 pub mod notifications;
 pub mod providers;
@@ -14,6 +15,7 @@ use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 
 use crate::commands::AppState;
+use crate::docker::LoginSessionManager;
 use crate::providers::agy::AgyAdapter;
 use crate::providers::runner::TokioCommandRunner;
 use crate::providers::ProviderRegistry;
@@ -82,6 +84,7 @@ pub fn run() {
             let app_state = AppState {
                 core: core.clone(),
                 agy_adapter,
+                login_sessions: Arc::new(LoginSessionManager::new()),
             };
             app.manage(app_state);
 
@@ -113,6 +116,11 @@ pub fn run() {
             commands::get_settings,
             commands::update_settings,
             commands::get_provider_capabilities,
+            commands::check_docker_status,
+            commands::start_container_login,
+            commands::complete_container_login,
+            commands::cancel_container_login,
+            commands::open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Quota Monitor");

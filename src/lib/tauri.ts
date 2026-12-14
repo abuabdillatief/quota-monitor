@@ -6,7 +6,9 @@ import type {
   AccountInput,
   AppSettings,
   DashboardState,
+  DockerStatus,
   ProviderCapabilities,
+  StartedContainerLogin,
 } from "../types/quota";
 
 export function isTauriRuntime(): boolean {
@@ -101,3 +103,51 @@ export async function listenDashboardUpdates(
     cb(event.payload);
   });
 }
+
+export async function checkDockerStatus(): Promise<DockerStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      available: false,
+      image_ready: false,
+      runtime_info: null,
+      error: "Tauri backend required to check Docker status",
+    };
+  }
+  return invoke<DockerStatus>("check_docker_status");
+}
+
+export async function startContainerLogin(): Promise<StartedContainerLogin> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri backend required to start container login");
+  }
+  return invoke<StartedContainerLogin>("start_container_login");
+}
+
+export async function completeContainerLogin(
+  sessionId: string,
+  authCode: string,
+  displayName: string | null,
+): Promise<DashboardState> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri backend required to complete container login");
+  }
+  return invoke<DashboardState>("complete_container_login", {
+    sessionId,
+    authCode,
+    displayName,
+  });
+}
+
+export async function cancelContainerLogin(sessionId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("cancel_container_login", { sessionId });
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
+  return invoke<void>("open_external_url", { url });
+}
+

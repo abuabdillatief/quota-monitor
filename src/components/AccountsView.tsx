@@ -1,11 +1,12 @@
 import { useState } from "react";
-import { Bell, Pencil, Plus, Trash2, UserCheck, X } from "lucide-react";
+import { Bell, Box, Pencil, Plus, Terminal, Trash2, UserCheck, X } from "lucide-react";
 
-import type {
-  Account,
-  AccountDashboardView,
-  AccountInput,
-  ProviderCapabilities,
+import {
+  isContainerProfile,
+  type Account,
+  type AccountDashboardView,
+  type AccountInput,
+  type ProviderCapabilities,
 } from "../types/quota";
 import { LimitationBanner } from "./LimitationBanner";
 
@@ -14,6 +15,7 @@ interface AccountsViewProps {
   providers: ProviderCapabilities[];
   onSave: (input: AccountInput) => Promise<void>;
   onDelete: (accountId: string) => Promise<void>;
+  onOpenAddContainer: () => void;
 }
 
 function emptyInput(defaultProvider: string): AccountInput {
@@ -57,6 +59,7 @@ export function AccountsView({
   providers,
   onSave,
   onDelete,
+  onOpenAddContainer,
 }: AccountsViewProps) {
   const defaultProvider = providers[0]?.provider_id ?? "agy";
   const [form, setForm] = useState<AccountInput | null>(null);
@@ -96,17 +99,27 @@ export function AccountsView({
             Active CLI accounts are also auto-registered on first verified poll.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            setError(null);
-            setForm(emptyInput(defaultProvider));
-          }}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-sky-500"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          Add account
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onOpenAddContainer}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-sky-500"
+          >
+            <Box className="h-3.5 w-3.5" />
+            Add Isolated Account
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setError(null);
+              setForm(emptyInput(defaultProvider));
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-xs hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Register manually
+          </button>
+        </div>
       </div>
 
       <LimitationBanner />
@@ -264,10 +277,20 @@ export function AccountsView({
                   <span className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
                     {account.provider_id}
                   </span>
-                  {account.is_currently_active && (
+                  {isContainerProfile(account.profile_ref) ? (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-indigo-500/15 px-2 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
+                      <Box className="h-3 w-3" />
+                      Container · Live
+                    </span>
+                  ) : account.is_currently_active ? (
                     <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
                       <UserCheck className="h-3 w-3" />
-                      Active in CLI
+                      Local CLI · Active
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-zinc-500/10 px-2 py-0.5 text-[10px] font-medium text-zinc-600 dark:text-zinc-400">
+                      <Terminal className="h-3 w-3" />
+                      Local CLI
                     </span>
                   )}
                   {!account.monitoring_enabled && (
@@ -303,7 +326,9 @@ export function AccountsView({
                     }}
                     className="rounded-lg bg-rose-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-rose-500"
                   >
-                    Confirm delete
+                    {isContainerProfile(account.profile_ref)
+                      ? "Delete account + container"
+                      : "Confirm delete"}
                   </button>
                 ) : (
                   <button

@@ -5,6 +5,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 
+use quota_monitor_lib::docker::{
+    container_name_from_profile_ref, extract_google_oauth_url, validate_container_name,
+    validate_oauth_url, volume_name_from_container,
+};
 use quota_monitor_lib::domain::models::{
     AccountInput, AccountStatus, AppSettings, QuotaSnapshot, RuntimePollStatus,
 };
@@ -630,6 +634,188 @@ fn dashboard_state_summary_picks_earliest_future_reset() {
         .expect("should select earliest future reset");
     assert_eq!(next.reset_at_utc, "2026-12-13T11:55:55Z");
     assert_eq!(next.model_group, "Gemini Models");
+}
+
+#[test]
+fn docker_container_allowlist_oauth_extractor_and_url_validation() {
+    // Valid managed container names
+    assert!(validate_container_name("qm-agy-a1b2c3d4e5").is_ok());
+    assert_eq!(
+        container_name_from_profile_ref("docker:qm-agy-a1b2c3d4e5").unwrap(),
+        "qm-agy-a1b2c3d4e5"
+    );
+    assert_eq!(
+        volume_name_from_container("qm-agy-a1b2c3d4e5").unwrap(),
+        "qm-agy-vol-a1b2c3d4e5"
+    );
+
+    // Reject injection / malformed names
+    for bad in [
+        "qm-agy-abc; rm -rf /",
+        "qm-agy-../escape",
+        "qm-agy-has space",
+        "qm-agy-UPPERCASE1",
+        "other-a1b2c3d4",
+        "qm-agy-123", // too short (<6)
+        "docker:qm-agy-a1b2c3d4",
+        "",
+    ] {
+        assert!(
+            validate_container_name(bad).is_err(),
+            "Should reject invalid container name: {bad}"
+        );
+    }
+    assert!(container_name_from_profile_ref("host:qm-agy-a1b2c3d4e5").is_err());
+
+    // Real `agy login --no-browser` output format
+    let sample = r#"
+Open this URL in a browser to sign in with Google:
+
+  https://accounts.google.com/o/oauth2/auth?client_id=123&redirect_uri=http%3A%2F%2Flocalhost&response_type=code&scope=email
+
+Paste the authorization code (or full callback URL) and press Enter:
+"#;
+    let url = extract_google_oauth_url(sample).expect("should extract OAuth URL");
+    assert!(url.starts_with("https://accounts.google.com/o/oauth2/auth?"));
+    assert!(validate_oauth_url(&url).is_ok());
+
+    // Reject non-Google URLs for external open
+    assert!(validate_oauth_url("https://evil.example.com/phish").is_err());
+    assert!(validate_oauth_url("file:///etc/passwd").is_err());
+    assert!(validate_oauth_url("https://accounts.google.com/ok\nrm -rf /").is_err());
+}
+
+#[tokio::test]
+async fn docker_exec_bracketed_identity_verification_and_mismatch_rejection() {
+    // 1. Valid docker exec poll verifies exact argument vectors and returns profile_ref
+    let runner = Arc::new(MockRunner::new(vec![
+        ok_out("Signed in as work@example.com (Google OAuth).\n"),
+        ok_out(AGY_1_5_30_FIXTURE),
+        ok_out("Signed in as work@example.com (Google OAuth).\n"),
+        ok_out("1.5.30\n"),
+    ]));
+    let adapter = AgyAdapter::new(runner.clone(), Some("/usr/local/bin/agy".into()))
+        .with_docker_binary(Some("/opt/homebrew/bin/docker".into()));
+
+    let report = adapter
+        .poll_active(Some("docker:qm-agy-work0001"))
+        .await
+        .expect("docker exec poll should succeed");
+
+    assert_eq!(report.verified_account_id, "work@example.com");
+    assert_eq!(report.profile_ref.as_deref(), Some("docker:qm-agy-work0001"));
+    assert_eq!(report.groups.len(), 2);
+
+    let inv = runner.invocations();
+    assert_eq!(
+        inv[0],
+        (
+            "/opt/homebrew/bin/docker".to_string(),
+            vec!["exec", "qm-agy-work0001", "agy", "login", "--status"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        )
+    );
+    assert_eq!(
+        inv[1].1,
+        vec!["exec", "qm-agy-work0001", "agy", "usage", "--json"]
+    );
+    assert_eq!(
+        inv[2].1,
+        vec!["exec", "qm-agy-work0001", "agy", "login", "--status"]
+    );
+    assert_eq!(inv[3].1, vec!["exec", "qm-agy-work0001", "agy", "--version"]);
+
+    // 2. Identity mismatch inside container discards snapshot
+    let runner_mismatch = Arc::new(MockRunner::new(vec![
+        ok_out("Signed in as a@example.com (Google OAuth)."),
+        ok_out(AGY_1_5_30_FIXTURE),
+        ok_out("Signed in as b@example.com (Google OAuth)."),
+    ]));
+    let adapter_mismatch = AgyAdapter::new(runner_mismatch, Some("/usr/local/bin/agy".into()))
+        .with_docker_binary(Some("/opt/homebrew/bin/docker".into()));
+    let err = adapter_mismatch
+        .poll_active(Some("docker:qm-agy-work0001"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AdapterError::IdentityMismatch { .. }));
+
+    // 3. Injection profile_ref rejected before invoking runner
+    let runner_unused = Arc::new(MockRunner::new(vec![]));
+    let adapter_unused = AgyAdapter::new(runner_unused.clone(), None);
+    assert!(adapter_unused
+        .poll_active(Some("docker:qm-agy-bad;whoami"))
+        .await
+        .is_err());
+    assert!(runner_unused.invocations().is_empty());
+}
+
+#[tokio::test]
+async fn scheduler_polls_host_and_two_docker_containers_sequentially_keeping_all_active() {
+    let db = Arc::new(Database::open_in_memory().unwrap());
+
+    // Pre-register two Docker container accounts (sorted alphabetically by display_name)
+    for (name, email, cid) in [
+        ("Container A", "work-a@example.com", "docker:qm-agy-cont0001"),
+        ("Container B", "work-b@example.com", "docker:qm-agy-cont0002"),
+    ] {
+        db.upsert_account(AccountInput {
+            id: None,
+            provider_id: "agy".to_string(),
+            display_name: name.to_string(),
+            verified_account_id: email.to_string(),
+            email: Some(email.to_string()),
+            profile_ref: Some(cid.to_string()),
+            monitoring_enabled: true,
+            notify_on_5h_reset: true,
+            notify_on_weekly_reset: true,
+            notify_on_available: true,
+            notify_on_low_quota: true,
+            notify_on_monitoring_error: true,
+            notify_on_stale: false,
+        })
+        .unwrap();
+    }
+
+    let runner = Arc::new(MockRunner::new(vec![
+        // 1. Host poll
+        ok_out("Signed in as host@example.com (Google OAuth)."),
+        ok_out(AGY_1_5_30_FIXTURE),
+        ok_out("Signed in as host@example.com (Google OAuth)."),
+        ok_out("1.5.30\n"),
+        // 2. Container A poll
+        ok_out("Signed in as work-a@example.com (Google OAuth)."),
+        ok_out(AGY_1_5_30_FIXTURE),
+        ok_out("Signed in as work-a@example.com (Google OAuth)."),
+        ok_out("1.5.30\n"),
+        // 3. Container B poll
+        ok_out("Signed in as work-b@example.com (Google OAuth)."),
+        ok_out(AGY_EXHAUSTED_FIXTURE),
+        ok_out("Signed in as work-b@example.com (Google OAuth)."),
+        ok_out("1.5.30\n"),
+    ]));
+
+    let adapter = Arc::new(
+        AgyAdapter::new(runner, Some("/usr/local/bin/agy".into()))
+            .with_docker_binary(Some("/opt/homebrew/bin/docker".into())),
+    );
+    let mut registry = ProviderRegistry::new();
+    registry.register(adapter);
+    let core = MonitorCore::new(db.clone(), Arc::new(registry));
+
+    let outcome = core.poll_once().await.expect("multi-account poll succeeds");
+    assert_eq!(outcome.state.accounts.len(), 3);
+    assert!(outcome
+        .state
+        .accounts
+        .iter()
+        .all(|v| v.account.is_currently_active));
+    assert!(outcome
+        .state
+        .accounts
+        .iter()
+        .all(|v| !v.model_groups.is_empty()));
 }
 
 /// Live read-only smoke test against the real local `agy` binary.

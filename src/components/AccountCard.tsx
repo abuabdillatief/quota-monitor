@@ -1,8 +1,8 @@
-import { AlertTriangle, Radio, ShieldCheck } from "lucide-react";
+import { AlertTriangle, Box, Radio, ShieldCheck, Terminal } from "lucide-react";
 
 import { formatRelativeAge } from "../lib/countdown";
 import { getStatusMeta } from "../lib/status";
-import type { AccountDashboardView } from "../types/quota";
+import { isContainerProfile, type AccountDashboardView } from "../types/quota";
 import { ModelGroupRow } from "./ModelGroupRow";
 
 interface AccountCardProps {
@@ -13,6 +13,7 @@ interface AccountCardProps {
 export function AccountCard({ view, nowMs }: AccountCardProps) {
   const { account, status, model_groups, has_elapsed_reset_while_inactive } = view;
   const meta = getStatusMeta(status);
+  const isContainer = isContainerProfile(account.profile_ref);
 
   return (
     <article className="rounded-xl border border-zinc-200/90 bg-white p-4 shadow-xs transition-colors dark:border-zinc-800 dark:bg-zinc-900/70">
@@ -25,14 +26,20 @@ export function AccountCard({ view, nowMs }: AccountCardProps) {
             <span className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase tracking-wide text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
               {account.provider_id}
             </span>
-            {account.is_currently_active ? (
+            {isContainer ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-indigo-500/15 px-2 py-0.5 text-[10px] font-medium text-indigo-700 ring-1 ring-indigo-500/30 dark:text-indigo-300">
+                <Box className="h-2.5 w-2.5" />
+                Container · Live
+              </span>
+            ) : account.is_currently_active ? (
               <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-700 ring-1 ring-sky-500/30 dark:text-sky-300">
                 <Radio className="h-2.5 w-2.5" />
-                Live active
+                Local CLI · Live
               </span>
             ) : (
               <span className="inline-flex items-center gap-1 rounded-full bg-zinc-500/10 px-2 py-0.5 text-[10px] font-medium text-zinc-600 ring-1 ring-zinc-500/20 dark:text-zinc-400">
-                Inactive · last synced {formatRelativeAge(account.last_synced_at_utc, nowMs)}
+                <Terminal className="h-2.5 w-2.5" />
+                Local CLI · last synced {formatRelativeAge(account.last_synced_at_utc, nowMs)}
               </span>
             )}
           </div>

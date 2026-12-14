@@ -6,7 +6,10 @@ import {
   getStatusMeta,
   selectNextUpcomingReset,
 } from "../lib/status";
-import type { AccountDashboardView } from "../types/quota";
+import {
+  isContainerProfile,
+  type AccountDashboardView,
+} from "../types/quota";
 
 function makeView(
   id: string,
@@ -68,6 +71,13 @@ describe("status helpers", () => {
     expect(formatWindowKind("five_hour")).toBe("5h");
     expect(formatWindowKind("weekly")).toBe("7d");
     expect(formatWindowKind({ other: "daily" })).toBe("daily");
+  });
+
+  it("detects Docker container profile references", () => {
+    expect(isContainerProfile("docker:qm-agy-a1b2c3d4e5")).toBe(true);
+    expect(isContainerProfile(null)).toBe(false);
+    expect(isContainerProfile(undefined)).toBe(false);
+    expect(isContainerProfile("local")).toBe(false);
   });
 });
 

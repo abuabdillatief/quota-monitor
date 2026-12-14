@@ -2,9 +2,15 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_autostart::ManagerExt;
+use tokio::process::Command;
 
+use crate::docker::{
+    check_docker_status as docker_check_status, remove_container_for_profile,
+    resolve_docker_binary, validate_oauth_url, DockerStatus, LoginSessionManager,
+    StartedContainerLogin, DOCKER_PROFILE_PREFIX,
+};
 use crate::domain::models::{
-    Account, AccountInput, AppSettings, DashboardState, ProviderCapabilities,
+    Account, AccountInput, AppSettings, DashboardState, ProviderCapabilities, DEFAULT_PROVIDER_ID,
 };
 use crate::providers::agy::AgyAdapter;
 use crate::providers::runner::TokioCommandRunner;
@@ -14,6 +20,7 @@ use crate::tray::update_tray_summary;
 pub struct AppState {
     pub core: Arc<MonitorCore>,
     pub agy_adapter: Arc<AgyAdapter<TokioCommandRunner>>,
+    pub login_sessions: Arc<LoginSessionManager>,
 }
 
 #[tauri::command]
@@ -52,11 +59,27 @@ pub fn upsert_account(
 }
 
 #[tauri::command]
-pub fn delete_account(
+pub async fn delete_account(
     app: AppHandle,
     state: State<'_, AppState>,
     account_id: String,
 ) -> Result<(), String> {
+    let existing = state
+        .core
+        .db
+        .get_account(&account_id)
+        .map_err(|e| e.to_string())?;
+
+    if let Some(acct) = existing {
+        if let Some(ref pref) = acct.profile_ref {
+            if pref.starts_with(DOCKER_PROFILE_PREFIX) {
+                if let Ok(docker_bin) = resolve_docker_binary(None) {
+                    let _ = remove_container_for_profile(&docker_bin, pref).await;
+                }
+            }
+        }
+    }
+
     state
         .core
         .db
@@ -97,7 +120,6 @@ pub fn update_settings(
         .agy_adapter
         .set_custom_binary_path(saved.agy_binary_path.clone());
 
-    // Apply OS start-at-login preference via tauri-plugin-autostart
     let autostart = app.autolaunch();
     if saved.start_at_login {
         let _ = autostart.enable();
@@ -120,4 +142,96 @@ pub fn get_provider_capabilities(
     state: State<'_, AppState>,
 ) -> Result<Vec<ProviderCapabilities>, String> {
     Ok(state.core.registry.list_capabilities())
+}
+
+#[tauri::command]
+pub async fn check_docker_status() -> Result<DockerStatus, String> {
+    let docker_bin = resolve_docker_binary(None)?;
+    Ok(docker_check_status(&docker_bin).await)
+}
+
+#[tauri::command]
+pub async fn start_container_login(
+    state: State<'_, AppState>,
+) -> Result<StartedContainerLogin, String> {
+    let docker_bin = resolve_docker_binary(None)?;
+    state.login_sessions.start_login(&docker_bin).await
+}
+
+#[tauri::command]
+pub async fn complete_container_login(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    auth_code: String,
+    display_name: Option<String>,
+) -> Result<DashboardState, String> {
+    let docker_bin = resolve_docker_binary(None)?;
+    let completed = state
+        .login_sessions
+        .complete_login(&docker_bin, &session_id, &auth_code)
+        .await?;
+
+    let resolved_name = display_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            completed
+                .email
+                .split('@')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&completed.email)
+                .to_string()
+        });
+
+    state
+        .core
+        .db
+        .upsert_account(AccountInput {
+            id: None,
+            provider_id: DEFAULT_PROVIDER_ID.to_string(),
+            display_name: resolved_name,
+            verified_account_id: completed.email.clone(),
+            email: Some(completed.email.clone()),
+            profile_ref: Some(completed.profile_ref.clone()),
+            monitoring_enabled: true,
+            notify_on_5h_reset: true,
+            notify_on_weekly_reset: true,
+            notify_on_available: true,
+            notify_on_low_quota: true,
+            notify_on_monitoring_error: true,
+            notify_on_stale: false,
+        })
+        .map_err(|e| e.to_string())?;
+
+    // Trigger immediate poll so the dashboard shows live quota right away
+    let outcome = state.core.poll_once().await?;
+    crate::notifications::dispatch_notifications(&app, &outcome.notifications);
+    update_tray_summary(&app, &outcome.state);
+    let _ = app.emit("dashboard-updated", &outcome.state);
+    Ok(outcome.state)
+}
+
+#[tauri::command]
+pub async fn cancel_container_login(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), String> {
+    let docker_bin = resolve_docker_binary(None)?;
+    state
+        .login_sessions
+        .cancel_login(&docker_bin, &session_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    validate_oauth_url(&url)?;
+    // Security: direct macOS `open` invocation (no shell), strictly allowlisted to https://accounts.google.com/
+    Command::new("/usr/bin/open")
+        .arg(url.trim())
+        .spawn()
+        .map_err(|e| format!("Failed to open browser: {e}"))?;
+    Ok(())
 }

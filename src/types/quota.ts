@@ -118,3 +118,21 @@ export interface AppSettings {
   start_at_login: boolean;
   notifications_enabled: boolean;
 }
+
+export interface DockerStatus {
+  available: boolean;
+  image_ready: boolean;
+  runtime_info: string | null;
+  error: string | null;
+}
+
+export interface StartedContainerLogin {
+  session_id: string;
+  container_name: string;
+  auth_url: string;
+}
+
+export function isContainerProfile(profileRef: string | null | undefined): boolean {
+  return Boolean(profileRef && profileRef.startsWith("docker:"));
+}
+

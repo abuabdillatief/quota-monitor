@@ -7,14 +7,15 @@ use chrono::Utc;
 use regex::Regex;
 use serde::Deserialize;
 
+use crate::docker::{container_name_from_profile_ref, resolve_docker_binary};
 use crate::domain::models::{
     BucketReading, ModelGroupReading, ProviderCapabilities, VerifiedUsageReport, WindowKind,
 };
 use crate::providers::runner::{CommandRunner, MAX_CLI_OUTPUT_BYTES};
 use crate::providers::{AdapterError, ProviderAdapter};
 
-const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
-const USAGE_TIMEOUT: Duration = Duration::from_secs(15);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+const USAGE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Deserialize)]
 struct AgyUsageEnvelope {
@@ -62,6 +63,7 @@ struct AgyBucket {
 pub struct AgyAdapter<R: CommandRunner> {
     runner: Arc<R>,
     custom_binary_path: RwLock<Option<String>>,
+    custom_docker_path: RwLock<Option<String>>,
     cached_version: RwLock<Option<String>>,
 }
 
@@ -70,8 +72,16 @@ impl<R: CommandRunner> AgyAdapter<R> {
         Self {
             runner,
             custom_binary_path: RwLock::new(custom_binary_path),
+            custom_docker_path: RwLock::new(None),
             cached_version: RwLock::new(None),
         }
+    }
+
+    pub fn with_docker_binary(self, docker_binary_path: Option<String>) -> Self {
+        if let Ok(mut guard) = self.custom_docker_path.write() {
+            *guard = docker_binary_path;
+        }
+        self
     }
 
     pub fn set_custom_binary_path(&self, path: Option<String>) {
@@ -80,6 +90,44 @@ impl<R: CommandRunner> AgyAdapter<R> {
         }
         if let Ok(mut ver) = self.cached_version.write() {
             *ver = None;
+        }
+    }
+
+    pub fn resolve_docker_path(&self) -> Result<String, AdapterError> {
+        let custom = self
+            .custom_docker_path
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        resolve_docker_binary(custom.as_deref()).map_err(AdapterError::InvalidBinaryPath)
+    }
+
+    async fn run_agy_command(
+        &self,
+        container_name: Option<&str>,
+        agy_args: &[&str],
+        cmd_timeout: Duration,
+    ) -> Result<crate::providers::runner::CommandOutput, AdapterError> {
+        match container_name {
+            None => {
+                let binary = self.resolve_binary_path()?;
+                self.runner
+                    .run(&binary, agy_args, cmd_timeout, MAX_CLI_OUTPUT_BYTES)
+                    .await
+                    .map_err(AdapterError::from)
+            }
+            Some(container) => {
+                let docker_bin = self.resolve_docker_path()?;
+                let mut args: Vec<&str> = Vec::with_capacity(3 + agy_args.len());
+                args.push("exec");
+                args.push(container);
+                args.push("agy");
+                args.extend_from_slice(agy_args);
+                self.runner
+                    .run(&docker_bin, &args, cmd_timeout, MAX_CLI_OUTPUT_BYTES)
+                    .await
+                    .map_err(AdapterError::from)
+            }
         }
     }
 
@@ -101,17 +149,19 @@ impl<R: CommandRunner> AgyAdapter<R> {
         Ok("agy".to_string())
     }
 
-    async fn read_login_status_email(&self, binary: &str) -> Result<String, AdapterError> {
+    async fn read_login_status_email(
+        &self,
+        container_name: Option<&str>,
+    ) -> Result<String, AdapterError> {
         let output = self
-            .runner
-            .run(binary, &["login", "--status"], STATUS_TIMEOUT, MAX_CLI_OUTPUT_BYTES)
+            .run_agy_command(container_name, &["login", "--status"], STATUS_TIMEOUT)
             .await?;
 
         if output.exit_code != 0 {
             let combined = format!("{} {}", output.stdout, output.stderr).to_lowercase();
             if combined.contains("not signed in")
                 || combined.contains("logged out")
-                || output.exit_code == 1
+                || (output.exit_code == 1 && !combined.contains("is not running") && !combined.contains("no such container"))
             {
                 return Err(AdapterError::SignedOut);
             }
@@ -129,23 +179,26 @@ impl<R: CommandRunner> AgyAdapter<R> {
         })
     }
 
-    async fn get_or_fetch_version(&self, binary: &str) -> Option<String> {
-        if let Ok(guard) = self.cached_version.read() {
-            if guard.is_some() {
-                return guard.clone();
+    async fn get_or_fetch_version(&self, container_name: Option<&str>) -> Option<String> {
+        if container_name.is_none() {
+            if let Ok(guard) = self.cached_version.read() {
+                if guard.is_some() {
+                    return guard.clone();
+                }
             }
         }
         let ver = match self
-            .runner
-            .run(binary, &["--version"], STATUS_TIMEOUT, MAX_CLI_OUTPUT_BYTES)
+            .run_agy_command(container_name, &["--version"], STATUS_TIMEOUT)
             .await
         {
             Ok(out) if out.exit_code == 0 => parse_version(&out.stdout),
             _ => None,
         };
-        if let Some(ref v) = ver {
-            if let Ok(mut guard) = self.cached_version.write() {
-                *guard = Some(v.clone());
+        if container_name.is_none() {
+            if let Some(ref v) = ver {
+                if let Ok(mut guard) = self.cached_version.write() {
+                    *guard = Some(v.clone());
+                }
             }
         }
         ver
@@ -301,9 +354,9 @@ impl<R: CommandRunner + 'static> ProviderAdapter for AgyAdapter<R> {
             provider_id: "agy".to_string(),
             display_name: "Antigravity CLI (agy)".to_string(),
             supports_native_profiles: false,
-            supports_background_multi_account: false,
+            supports_background_multi_account: true,
             limitation_note: Some(
-                "Antigravity CLI (agy 1.5.x) stores one active session in macOS Keychain with no profile flags. Quota Monitor live-polls the currently signed-in account and retains last verified snapshots with live local countdowns for inactive accounts."
+                "Local macOS agy tracks the currently signed-in account. Add additional accounts via Isolated Docker Containers (~2 MiB idle RAM each) for simultaneous live multi-account monitoring."
                     .to_string(),
             ),
         }
@@ -331,17 +384,23 @@ impl<R: CommandRunner + 'static> ProviderAdapter for AgyAdapter<R> {
 
     async fn poll_active(
         &self,
-        _profile_ref: Option<&str>,
+        profile_ref: Option<&str>,
     ) -> Result<VerifiedUsageReport, AdapterError> {
-        let binary = self.resolve_binary_path()?;
+        let container_name = match profile_ref {
+            None => None,
+            Some(pref) => Some(
+                container_name_from_profile_ref(pref)
+                    .map_err(AdapterError::InvalidBinaryPath)?,
+            ),
+        };
+        let container_ref = container_name.as_deref();
 
         // Step 1: Bracketed identity check BEFORE usage poll
-        let email_before = self.read_login_status_email(&binary).await?;
+        let email_before = self.read_login_status_email(container_ref).await?;
 
         // Step 2: Read-only quota query (zero AI turns, zero tokens)
         let usage_out = self
-            .runner
-            .run(&binary, &["usage", "--json"], USAGE_TIMEOUT, MAX_CLI_OUTPUT_BYTES)
+            .run_agy_command(container_ref, &["usage", "--json"], USAGE_TIMEOUT)
             .await?;
         if usage_out.exit_code != 0 {
             let msg = first_non_empty(&usage_out.stderr, &usage_out.stdout);
@@ -356,7 +415,7 @@ impl<R: CommandRunner + 'static> ProviderAdapter for AgyAdapter<R> {
         let groups = parse_usage_json(&usage_out.stdout)?;
 
         // Step 3: Bracketed identity check AFTER usage poll
-        let email_after = self.read_login_status_email(&binary).await?;
+        let email_after = self.read_login_status_email(container_ref).await?;
         if email_before != email_after {
             return Err(AdapterError::IdentityMismatch {
                 before: email_before,
@@ -364,13 +423,13 @@ impl<R: CommandRunner + 'static> ProviderAdapter for AgyAdapter<R> {
             });
         }
 
-        let cli_version = self.get_or_fetch_version(&binary).await;
+        let cli_version = self.get_or_fetch_version(container_ref).await;
 
         Ok(VerifiedUsageReport {
             provider_id: "agy".to_string(),
             verified_account_id: email_before.clone(),
             email: Some(email_before),
-            profile_ref: None,
+            profile_ref: profile_ref.map(str::to_string),
             cli_version,
             collected_at_utc: Utc::now().to_rfc3339(),
             groups,

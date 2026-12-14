@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Gauge,
   LayoutDashboard,
+  Plus,
   RefreshCw,
   Settings,
   Users,
@@ -10,6 +11,7 @@ import {
 
 import { AccountCard } from "./components/AccountCard";
 import { AccountsView } from "./components/AccountsView";
+import { AddContainerAccountModal } from "./components/AddContainerAccountModal";
 import { LimitationBanner } from "./components/LimitationBanner";
 import { SettingsView } from "./components/SettingsView";
 import { SummaryBar } from "./components/SummaryBar";
@@ -42,6 +44,7 @@ export function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [addModalOpen, setAddModalOpen] = useState(false);
 
   // Local 1-second tick for live monospaced countdowns without polling the CLI
   useEffect(() => {
@@ -164,17 +167,28 @@ export function App() {
             ))}
           </nav>
 
-          <button
-            type="button"
-            onClick={handleRefresh}
-            disabled={refreshing || dashboard?.summary.is_polling}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-800 shadow-xs transition-colors hover:bg-zinc-100 disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800"
-          >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${refreshing || dashboard?.summary.is_polling ? "animate-spin text-sky-500" : ""}`}
-            />
-            Refresh
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setAddModalOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition-colors hover:bg-sky-500"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Add Account
+            </button>
+
+            <button
+              type="button"
+              onClick={handleRefresh}
+              disabled={refreshing || dashboard?.summary.is_polling}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-800 shadow-xs transition-colors hover:bg-zinc-100 disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${refreshing || dashboard?.summary.is_polling ? "animate-spin text-sky-500" : ""}`}
+              />
+              Refresh
+            </button>
+          </div>
         </div>
       </header>
 
@@ -235,6 +249,7 @@ export function App() {
             providers={dashboard.providers}
             onSave={handleSaveAccount}
             onDelete={handleDeleteAccount}
+            onOpenAddContainer={() => setAddModalOpen(true)}
           />
         )}
 
@@ -242,6 +257,12 @@ export function App() {
           <SettingsView settings={settings} onSave={handleSaveSettings} />
         )}
       </main>
+
+      <AddContainerAccountModal
+        open={addModalOpen}
+        onClose={() => setAddModalOpen(false)}
+        onCompleted={(updated) => setDashboard(updated)}
+      />
     </div>
   );
 }

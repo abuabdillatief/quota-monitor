@@ -13,13 +13,14 @@ Built with **Tauri 2 (Rust)**, **React 19 + TypeScript**, **Tailwind CSS**, and 
 - **No shell execution:** Subprocesses are spawned directly via `tokio::process::Command` with strict timeouts (5s status, 15s usage) and a 256 KB stdout/stderr cap.
 - **Local-only:** Zero cloud backend, zero telemetry, zero listening network ports.
 
-## Honest Multi-Account Behavior (`agy 1.5.x`)
+## Multi-Account Live Monitoring (`agy 1.5.x`)
 
-`agy 1.5.x` stores one active Google OAuth session in macOS Apple Keychain and provides no `--profile` or `--account` flags. Rather than compromising security or automating account switching:
+`agy 1.5.x` stores one active Google OAuth session in macOS Apple Keychain and provides no `--profile` or `--account` flags. Quota Monitor supports two safe modes without ever reading Keychain or `~/.gemini`:
 
-- Quota Monitor live-polls whichever account is currently signed in via `agy`, matching or auto-registering it by lowercased verified email.
-- Inactive registered accounts stay on the dashboard with their last verified snapshots, live local reset countdowns, and clear `Inactive` / `Stale data` badges.
-- When an inactive account's recorded reset timestamp passes, the UI displays **`Reset passed — switch to verify`** and never fabricates `100%`.
+1. **Local CLI (macOS host):** Live-polls whichever account is currently signed in on the host via `agy`, matching or auto-registering it by lowercased verified email.
+2. **Isolated Docker Containers (simultaneous live multi-account):** Click **+ Add Account** in the app to spin up a lightweight container (`quota-monitor-agy:latest`, ~2 MiB idle RAM, `--memory=256m`, zero listening ports) with its own isolated volume and sign in via `agy login --no-browser`. The authorization code is piped directly in memory and never stored or logged. Containers are polled sequentially via bracketed `docker exec <container> agy login --status` + `agy usage --json` + `agy login --status`, and deleting the account removes its container and volume cleanly.
+
+Inactive host-only accounts remain on the dashboard with their last verified snapshots, live local countdowns, and **`Reset passed — switch to verify`** when a recorded reset time elapses (never fabricating `100%`).
 
 ## Features
 

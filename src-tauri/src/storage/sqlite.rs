@@ -370,11 +370,15 @@ impl Database {
             }
         };
 
-        // Mark all other accounts of this provider inactive
-        tx.execute(
-            "UPDATE accounts SET is_currently_active = 0 WHERE provider_id = ?1 AND id != ?2",
-            params![report.provider_id, account_id],
-        )?;
+        // Only host polls (profile_ref IS NULL) mark other host accounts inactive.
+        // Isolated container accounts (profile_ref IS NOT NULL) stay independently active.
+        if report.profile_ref.is_none() {
+            tx.execute(
+                "UPDATE accounts SET is_currently_active = 0
+                 WHERE provider_id = ?1 AND id != ?2 AND (profile_ref IS NULL OR profile_ref = '')",
+                params![report.provider_id, account_id],
+            )?;
+        }
 
         if monitoring_enabled {
             tx.execute(
@@ -384,9 +388,16 @@ impl Database {
                     last_synced_at_utc = ?2,
                     last_error = NULL,
                     email = COALESCE(?3, email),
-                    updated_at_utc = ?4
+                    profile_ref = COALESCE(?4, profile_ref),
+                    updated_at_utc = ?5
                  WHERE id = ?1",
-                params![account_id, report.collected_at_utc, report.email, now],
+                params![
+                    account_id,
+                    report.collected_at_utc,
+                    report.email,
+                    report.profile_ref,
+                    now
+                ],
             )?;
 
             let data_source = format!("{}-cli", report.provider_id);
@@ -461,7 +472,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         conn.execute(
             "UPDATE accounts SET is_currently_active = 0, last_error = COALESCE(?2, last_error), updated_at_utc = ?3
-             WHERE provider_id = ?1 AND is_currently_active = 1",
+             WHERE provider_id = ?1 AND is_currently_active = 1 AND (profile_ref IS NULL OR profile_ref = '')",
             params![provider_id, error_msg, now],
         )?;
         Ok(())
@@ -476,8 +487,22 @@ impl Database {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         conn.execute(
             "UPDATE accounts SET last_error = ?2, updated_at_utc = ?3
-             WHERE provider_id = ?1 AND is_currently_active = 1",
+             WHERE provider_id = ?1 AND is_currently_active = 1 AND (profile_ref IS NULL OR profile_ref = '')",
             params![provider_id, error_msg, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_account_poll_error(
+        &self,
+        account_id: &str,
+        error_msg: &str,
+    ) -> Result<(), StorageError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        conn.execute(
+            "UPDATE accounts SET last_error = ?2, updated_at_utc = ?3 WHERE id = ?1",
+            params![account_id, error_msg, now],
         )?;
         Ok(())
     }
