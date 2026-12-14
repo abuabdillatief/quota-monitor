@@ -55,6 +55,24 @@ export function getStatusMeta(status: AccountStatus): StatusMeta {
           "bg-slate-500/15 text-slate-700 dark:text-slate-300 ring-1 ring-slate-500/30",
         dotClass: "bg-slate-400",
       };
+    case "needs_relogin":
+      return {
+        label: "Needs Re-login",
+        badgeClass:
+          "bg-rose-500/20 text-rose-700 dark:text-rose-200 ring-1 ring-rose-500/40",
+        dotClass: "bg-rose-500",
+      };
+  }
+}
+
+export function getProviderLabel(providerId: string): string {
+  switch (providerId) {
+    case "agy":
+      return "Antigravity";
+    case "codex":
+      return "Codex";
+    default:
+      return providerId;
   }
 }
 

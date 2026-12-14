@@ -11,22 +11,30 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 use uuid::Uuid;
 
+use crate::domain::models::{CODEX_PROVIDER_ID, DEFAULT_PROVIDER_ID};
 use crate::providers::agy::{parse_login_status_email, validate_binary_path};
+use crate::providers::codex::{
+    has_required_codex_responses, parse_codex_rpc_output, CODEX_RPC_PAYLOAD,
+};
 use crate::providers::runner::{CommandRunner, TokioCommandRunner, MAX_CLI_OUTPUT_BYTES};
 
 pub const BASE_IMAGE_NAME: &str = "quota-monitor-agy:latest";
+pub const CODEX_BASE_IMAGE_NAME: &str = "quota-monitor-codex:latest";
 pub const DOCKER_PROFILE_PREFIX: &str = "docker:";
 pub const DOCKERFILE_AGY: &str = include_str!("../../docker/Dockerfile.agy");
+pub const DOCKERFILE_CODEX: &str = include_str!("../../docker/Dockerfile.codex");
 
 const DOCKER_QUICK_TIMEOUT: Duration = Duration::from_secs(10);
 const DOCKER_BUILD_TIMEOUT: Duration = Duration::from_secs(300);
 const LOGIN_URL_TIMEOUT: Duration = Duration::from_secs(15);
 const LOGIN_COMPLETE_TIMEOUT: Duration = Duration::from_secs(25);
+const CODEX_DEVICE_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DockerStatus {
     pub available: bool,
     pub image_ready: bool,
+    pub codex_image_ready: bool,
     pub runtime_info: Option<String>,
     pub error: Option<String>,
 }
@@ -34,20 +42,25 @@ pub struct DockerStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StartedContainerLogin {
     pub session_id: String,
+    pub provider_id: String,
     pub container_name: String,
     pub auth_url: String,
+    pub device_code: Option<String>,
+    pub is_relogin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletedContainerLogin {
+    pub provider_id: String,
     pub container_name: String,
     pub profile_ref: String,
     pub email: String,
+    pub existing_account_id: Option<String>,
 }
 
-/// Strictly validates container names against `^qm-agy-[a-z0-9]{6,24}$`.
+/// Strictly validates container names against `^qm-(agy|codex)-[a-z0-9]{6,24}$`.
 pub fn validate_container_name(name: &str) -> Result<(), String> {
-    let re = Regex::new(r"^qm-agy-[a-z0-9]{6,24}$").expect("valid regex");
+    let re = Regex::new(r"^qm-(agy|codex)-[a-z0-9]{6,24}$").expect("valid regex");
     if re.is_match(name) {
         Ok(())
     } else {
@@ -65,10 +78,13 @@ pub fn container_name_from_profile_ref(profile_ref: &str) -> Result<String, Stri
 
 pub fn volume_name_from_container(container_name: &str) -> Result<String, String> {
     validate_container_name(container_name)?;
-    let suffix = container_name
-        .strip_prefix("qm-agy-")
-        .ok_or_else(|| format!("Invalid container prefix: '{container_name}'"))?;
-    Ok(format!("qm-agy-vol-{suffix}"))
+    if let Some(suffix) = container_name.strip_prefix("qm-agy-") {
+        return Ok(format!("qm-agy-vol-{suffix}"));
+    }
+    if let Some(suffix) = container_name.strip_prefix("qm-codex-") {
+        return Ok(format!("qm-codex-vol-{suffix}"));
+    }
+    Err(format!("Invalid container prefix: '{container_name}'"))
 }
 
 /// Extracts the Google OAuth URL from `agy login --no-browser` output.
@@ -77,11 +93,41 @@ pub fn extract_google_oauth_url(text: &str) -> Option<String> {
     re.find(text).map(|m| m.as_str().to_string())
 }
 
-/// Strictly validates that an external URL opened from the app is a Google OAuth URL.
+/// Extracts the verification URL and one-time device code from `codex login --device-auth` output.
+pub fn extract_codex_device_auth(text: &str) -> Option<(String, String)> {
+    // Strip ANSI escape codes first
+    let ansi_re = Regex::new(r"\x1b\[[0-9;]*[a-zA-Z]").ok()?;
+    let clean = ansi_re.replace_all(text, "");
+
+    let url_re = Regex::new(r#"https://(?:auth\.openai\.com|chatgpt\.com)[^\s"'<>]+"#).ok()?;
+    let url = url_re
+        .find(&clean)?
+        .as_str()
+        .trim_end_matches(['.', ',', ')'])
+        .to_string();
+
+    // Matches codes like ABCD-1234 or ABCD-EFGH
+    let code_re = Regex::new(r"\b([A-Z0-9]{4,5}-[A-Z0-9]{4,5})\b").ok()?;
+    let code = code_re
+        .captures(&clean)?
+        .get(1)?
+        .as_str()
+        .to_string();
+
+    Some((url, code))
+}
+
+/// Strictly validates that an external URL opened from the app is an allowed OAuth / device-auth URL.
 pub fn validate_oauth_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
-    if !trimmed.starts_with("https://accounts.google.com/") {
-        return Err("Only https://accounts.google.com/ URLs may be opened".to_string());
+    let allowed = trimmed.starts_with("https://accounts.google.com/")
+        || trimmed.starts_with("https://auth.openai.com/")
+        || trimmed.starts_with("https://chatgpt.com/");
+    if !allowed {
+        return Err(
+            "Only https://accounts.google.com/, https://auth.openai.com/, or https://chatgpt.com/ URLs may be opened"
+                .to_string(),
+        );
     }
     if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("URL contains invalid characters".to_string());
@@ -102,6 +148,14 @@ pub fn resolve_docker_binary(custom_path: Option<&str>) -> Result<String, String
     }
 
     Ok("docker".to_string())
+}
+
+fn image_spec_for_provider(provider_id: &str) -> Result<(&'static str, &'static str, &'static str), String> {
+    match provider_id {
+        DEFAULT_PROVIDER_ID => Ok((BASE_IMAGE_NAME, DOCKERFILE_AGY, "/root/.gemini")),
+        CODEX_PROVIDER_ID => Ok((CODEX_BASE_IMAGE_NAME, DOCKERFILE_CODEX, "/var/lib/codex")),
+        other => Err(format!("Unsupported Docker provider: '{other}'")),
+    }
 }
 
 pub async fn check_docker_status(docker_bin: &str) -> DockerStatus {
@@ -125,18 +179,32 @@ pub async fn check_docker_status(docker_bin: &str) -> DockerStatus {
                     Some(s.to_string())
                 }
             };
-            let img_res = runner
-                .run(
-                    docker_bin,
-                    &["image", "inspect", BASE_IMAGE_NAME],
-                    DOCKER_QUICK_TIMEOUT,
-                    MAX_CLI_OUTPUT_BYTES,
-                )
-                .await;
-            let image_ready = matches!(img_res, Ok(o) if o.exit_code == 0);
+            let agy_ready = matches!(
+                runner
+                    .run(
+                        docker_bin,
+                        &["image", "inspect", BASE_IMAGE_NAME],
+                        DOCKER_QUICK_TIMEOUT,
+                        MAX_CLI_OUTPUT_BYTES,
+                    )
+                    .await,
+                Ok(o) if o.exit_code == 0
+            );
+            let codex_ready = matches!(
+                runner
+                    .run(
+                        docker_bin,
+                        &["image", "inspect", CODEX_BASE_IMAGE_NAME],
+                        DOCKER_QUICK_TIMEOUT,
+                        MAX_CLI_OUTPUT_BYTES,
+                    )
+                    .await,
+                Ok(o) if o.exit_code == 0
+            );
             DockerStatus {
                 available: true,
-                image_ready,
+                image_ready: agy_ready,
+                codex_image_ready: codex_ready,
                 runtime_info,
                 error: None,
             }
@@ -150,6 +218,7 @@ pub async fn check_docker_status(docker_bin: &str) -> DockerStatus {
             DockerStatus {
                 available: false,
                 image_ready: false,
+                codex_image_ready: false,
                 runtime_info: None,
                 error: Some(msg),
             }
@@ -157,20 +226,24 @@ pub async fn check_docker_status(docker_bin: &str) -> DockerStatus {
         Err(e) => DockerStatus {
             available: false,
             image_ready: false,
+            codex_image_ready: false,
             runtime_info: None,
             error: Some(e.to_string()),
         },
     }
 }
 
-pub async fn ensure_base_image(docker_bin: &str) -> Result<(), String> {
+pub async fn ensure_base_image_for_provider(
+    docker_bin: &str,
+    provider_id: &str,
+) -> Result<(), String> {
+    let (image_name, dockerfile_src, _) = image_spec_for_provider(provider_id)?;
     let runner = TokioCommandRunner;
 
-    // Fast path: image already built locally
     if let Ok(out) = runner
         .run(
             docker_bin,
-            &["image", "inspect", BASE_IMAGE_NAME],
+            &["image", "inspect", image_name],
             DOCKER_QUICK_TIMEOUT,
             MAX_CLI_OUTPUT_BYTES,
         )
@@ -181,8 +254,6 @@ pub async fn ensure_base_image(docker_bin: &str) -> Result<(), String> {
         }
     }
 
-    // Check if ubuntu:24.04 is already cached locally so we can pass --pull=false
-    // (avoids macOS keychain credential helper issues in non-interactive shells)
     let ubuntu_cached = matches!(
         runner
             .run(
@@ -195,18 +266,19 @@ pub async fn ensure_base_image(docker_bin: &str) -> Result<(), String> {
         Ok(o) if o.exit_code == 0
     );
 
-    let build_dir = std::env::temp_dir().join(format!("qm-docker-build-{}", Uuid::new_v4().simple()));
+    let build_dir =
+        std::env::temp_dir().join(format!("qm-docker-build-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&build_dir)
         .map_err(|e| format!("Failed to create temporary Docker build directory: {e}"))?;
     let dockerfile_path = build_dir.join("Dockerfile");
-    std::fs::write(&dockerfile_path, DOCKERFILE_AGY)
+    std::fs::write(&dockerfile_path, dockerfile_src)
         .map_err(|e| format!("Failed to write Dockerfile: {e}"))?;
 
     let build_dir_str = build_dir.to_string_lossy().to_string();
     let args: Vec<&str> = if ubuntu_cached {
-        vec!["build", "--pull=false", "-t", BASE_IMAGE_NAME, &build_dir_str]
+        vec!["build", "--pull=false", "-t", image_name, &build_dir_str]
     } else {
-        vec!["build", "-t", BASE_IMAGE_NAME, &build_dir_str]
+        vec!["build", "-t", image_name, &build_dir_str]
     };
 
     let res = runner
@@ -219,14 +291,14 @@ pub async fn ensure_base_image(docker_bin: &str) -> Result<(), String> {
         Ok(out) if out.exit_code == 0 => Ok(()),
         Ok(out) => Err(format!(
             "Failed to build base image {}: {}",
-            BASE_IMAGE_NAME,
+            image_name,
             if !out.stderr.trim().is_empty() {
                 out.stderr.trim()
             } else {
                 out.stdout.trim()
             }
         )),
-        Err(e) => Err(format!("Failed to build base image {}: {e}", BASE_IMAGE_NAME)),
+        Err(e) => Err(format!("Failed to build base image {}: {e}", image_name)),
     }
 }
 
@@ -291,10 +363,13 @@ pub async fn remove_container_for_profile(
 }
 
 struct PendingLogin {
+    provider_id: String,
     container_name: String,
     volume_name: String,
+    cleanup_on_abort: bool,
+    existing_account_id: Option<String>,
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: ChildStdout,
 }
 
@@ -310,15 +385,20 @@ impl LoginSessionManager {
         }
     }
 
-    pub async fn start_login(&self, docker_bin: &str) -> Result<StartedContainerLogin, String> {
-        ensure_base_image(docker_bin).await?;
+    pub async fn start_login(
+        &self,
+        docker_bin: &str,
+        provider_id: &str,
+    ) -> Result<StartedContainerLogin, String> {
+        let (image_name, _, mount_path) = image_spec_for_provider(provider_id)?;
+        ensure_base_image_for_provider(docker_bin, provider_id).await?;
 
         let short_id = &Uuid::new_v4().simple().to_string()[..10];
-        let container_name = format!("qm-agy-{short_id}");
-        let volume_name = format!("qm-agy-vol-{short_id}");
+        let container_name = format!("qm-{provider_id}-{short_id}");
+        let volume_name = format!("qm-{provider_id}-vol-{short_id}");
         validate_container_name(&container_name)?;
 
-        let mount_arg = format!("{volume_name}:/root/.gemini");
+        let mount_arg = format!("{volume_name}:{mount_path}");
         let runner = TokioCommandRunner;
         let run_out = runner
             .run(
@@ -336,7 +416,7 @@ impl LoginSessionManager {
                     &mount_arg,
                     "-l",
                     "quota-monitor.managed=true",
-                    BASE_IMAGE_NAME,
+                    image_name,
                 ],
                 Duration::from_secs(20),
                 MAX_CLI_OUTPUT_BYTES,
@@ -352,10 +432,62 @@ impl LoginSessionManager {
             ));
         }
 
-        // Security: invoke docker directly (no shell), pipe stdin/stdout for `agy login --no-browser`
-        let mut child = match Command::new(docker_bin)
-            .args(["exec", "-i", &container_name, "agy", "login", "--no-browser"])
-            .stdin(Stdio::piped())
+        self.spawn_login_in_container(
+            docker_bin,
+            provider_id,
+            container_name,
+            volume_name,
+            true,
+            None,
+        )
+        .await
+    }
+
+    /// Re-authenticates inside an existing container without deleting the container/volume on cancel or error.
+    pub async fn start_relogin(
+        &self,
+        docker_bin: &str,
+        provider_id: &str,
+        profile_ref: &str,
+        existing_account_id: String,
+    ) -> Result<StartedContainerLogin, String> {
+        let _ = image_spec_for_provider(provider_id)?;
+        let container_name = container_name_from_profile_ref(profile_ref)?;
+        let volume_name = volume_name_from_container(&container_name)?;
+
+        // Ensure container is running before exec
+        let _ = ensure_container_started(docker_bin, &container_name).await;
+
+        self.spawn_login_in_container(
+            docker_bin,
+            provider_id,
+            container_name,
+            volume_name,
+            false,
+            Some(existing_account_id),
+        )
+        .await
+    }
+
+    async fn spawn_login_in_container(
+        &self,
+        docker_bin: &str,
+        provider_id: &str,
+        container_name: String,
+        volume_name: String,
+        cleanup_on_abort: bool,
+        existing_account_id: Option<String>,
+    ) -> Result<StartedContainerLogin, String> {
+        let mut cmd = Command::new(docker_bin);
+        if provider_id == CODEX_PROVIDER_ID {
+            cmd.args(["exec", &container_name, "codex", "login", "--device-auth"])
+                .stdin(Stdio::null());
+        } else {
+            cmd.args(["exec", "-i", &container_name, "agy", "login", "--no-browser"])
+                .stdin(Stdio::piped());
+        }
+
+        let mut child = match cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -363,74 +495,87 @@ impl LoginSessionManager {
         {
             Ok(c) => c,
             Err(e) => {
-                let _ =
-                    cleanup_container_and_volume(docker_bin, &container_name, &volume_name).await;
-                return Err(format!("Failed to launch agy login inside container: {e}"));
+                if cleanup_on_abort {
+                    let _ = cleanup_container_and_volume(docker_bin, &container_name, &volume_name)
+                        .await;
+                }
+                return Err(format!(
+                    "Failed to launch {provider_id} login inside container: {e}"
+                ));
             }
         };
 
-        let stdin = match child.stdin.take() {
-            Some(s) => s,
-            None => {
-                let _ = child.kill().await;
-                let _ =
-                    cleanup_container_and_volume(docker_bin, &container_name, &volume_name).await;
-                return Err("Failed to open stdin for agy login".to_string());
-            }
-        };
+        let stdin = child.stdin.take();
         let mut stdout = match child.stdout.take() {
             Some(s) => s,
             None => {
                 let _ = child.kill().await;
-                let _ =
-                    cleanup_container_and_volume(docker_bin, &container_name, &volume_name).await;
-                return Err("Failed to open stdout for agy login".to_string());
+                if cleanup_on_abort {
+                    let _ = cleanup_container_and_volume(docker_bin, &container_name, &volume_name)
+                        .await;
+                }
+                return Err("Failed to open stdout for login".to_string());
             }
         };
 
-        // Read stdout chunks until the Google OAuth URL appears (15s timeout)
-        let read_url_res = timeout(LOGIN_URL_TIMEOUT, async {
+        let read_res = timeout(LOGIN_URL_TIMEOUT, async {
             let mut acc = String::new();
             let mut buf = [0u8; 2048];
             loop {
                 let n = stdout
                     .read(&mut buf)
                     .await
-                    .map_err(|e| format!("Failed reading agy login output: {e}"))?;
+                    .map_err(|e| format!("Failed reading login output: {e}"))?;
                 if n == 0 {
-                    return Err("agy login exited before printing sign-in URL".to_string());
+                    return Err(format!(
+                        "{provider_id} login exited before printing sign-in instructions"
+                    ));
                 }
                 acc.push_str(&String::from_utf8_lossy(&buf[..n]));
-                if let Some(url) = extract_google_oauth_url(&acc) {
-                    return Ok(url);
+                if provider_id == CODEX_PROVIDER_ID {
+                    if let Some((url, code)) = extract_codex_device_auth(&acc) {
+                        return Ok((url, Some(code)));
+                    }
+                } else if let Some(url) = extract_google_oauth_url(&acc) {
+                    return Ok((url, None));
                 }
                 if acc.len() > 64 * 1024 {
-                    return Err("agy login output exceeded buffer without OAuth URL".to_string());
+                    return Err("Login output exceeded buffer without sign-in URL".to_string());
                 }
             }
         })
         .await;
 
-        let auth_url = match read_url_res {
-            Ok(Ok(url)) => url,
+        let (auth_url, device_code) = match read_res {
+            Ok(Ok(pair)) => pair,
             Ok(Err(msg)) => {
                 let _ = child.kill().await;
-                let _ =
-                    cleanup_container_and_volume(docker_bin, &container_name, &volume_name).await;
+                if cleanup_on_abort {
+                    let _ = cleanup_container_and_volume(docker_bin, &container_name, &volume_name)
+                        .await;
+                }
                 return Err(msg);
             }
             Err(_) => {
                 let _ = child.kill().await;
-                let _ =
-                    cleanup_container_and_volume(docker_bin, &container_name, &volume_name).await;
-                return Err("Timed out waiting for Google sign-in URL from agy".to_string());
+                if cleanup_on_abort {
+                    let _ = cleanup_container_and_volume(docker_bin, &container_name, &volume_name)
+                        .await;
+                }
+                return Err(format!(
+                    "Timed out waiting for sign-in URL from {provider_id} login"
+                ));
             }
         };
 
         let session_id = Uuid::new_v4().to_string();
+        let is_relogin = existing_account_id.is_some();
         let pending = PendingLogin {
+            provider_id: provider_id.to_string(),
             container_name: container_name.clone(),
             volume_name,
+            cleanup_on_abort,
+            existing_account_id,
             child,
             stdin,
             stdout,
@@ -439,8 +584,11 @@ impl LoginSessionManager {
 
         Ok(StartedContainerLogin {
             session_id,
+            provider_id: provider_id.to_string(),
             container_name,
             auth_url,
+            device_code,
+            is_relogin,
         })
     }
 
@@ -448,16 +596,8 @@ impl LoginSessionManager {
         &self,
         docker_bin: &str,
         session_id: &str,
-        auth_code: &str,
+        auth_code: Option<&str>,
     ) -> Result<CompletedContainerLogin, String> {
-        let trimmed_code = auth_code.trim();
-        if trimmed_code.is_empty() {
-            return Err("Authorization code or callback URL is required".to_string());
-        }
-        if trimmed_code.contains('\n') || trimmed_code.contains('\r') {
-            return Err("Authorization code must be a single line".to_string());
-        }
-
         let pending = self
             .sessions
             .lock()
@@ -466,31 +606,70 @@ impl LoginSessionManager {
             .ok_or_else(|| "Login session expired or not found. Please start again.".to_string())?;
 
         let PendingLogin {
+            provider_id,
             container_name,
             volume_name,
+            cleanup_on_abort,
+            existing_account_id,
             mut child,
-            mut stdin,
+            stdin,
             mut stdout,
         } = pending;
 
-        // Pipe the authorization code directly to stdin in memory and drop immediately (never logged/stored).
-        let payload = format!("{trimmed_code}\n");
-        let write_res = async {
-            stdin.write_all(payload.as_bytes()).await?;
-            stdin.flush().await?;
-            drop(stdin);
-            Ok::<(), std::io::Error>(())
-        }
-        .await;
+        if provider_id == DEFAULT_PROVIDER_ID {
+            let trimmed_code = auth_code.unwrap_or("").trim();
+            if trimmed_code.is_empty() {
+                let _ = child.kill().await;
+                if cleanup_on_abort {
+                    let _ = cleanup_container_and_volume(docker_bin, &container_name, &volume_name)
+                        .await;
+                }
+                return Err("Authorization code or callback URL is required".to_string());
+            }
+            if trimmed_code.contains('\n') || trimmed_code.contains('\r') {
+                let _ = child.kill().await;
+                if cleanup_on_abort {
+                    let _ = cleanup_container_and_volume(docker_bin, &container_name, &volume_name)
+                        .await;
+                }
+                return Err("Authorization code must be a single line".to_string());
+            }
 
-        if let Err(e) = write_res {
-            let _ = child.kill().await;
-            let _ = cleanup_container_and_volume(docker_bin, &container_name, &volume_name).await;
-            return Err(format!("Failed sending authorization code to agy: {e}"));
+            let Some(mut stdin_pipe) = stdin else {
+                let _ = child.kill().await;
+                if cleanup_on_abort {
+                    let _ = cleanup_container_and_volume(docker_bin, &container_name, &volume_name)
+                        .await;
+                }
+                return Err("Login stdin pipe unavailable".to_string());
+            };
+
+            let payload = format!("{trimmed_code}\n");
+            let write_res = async {
+                stdin_pipe.write_all(payload.as_bytes()).await?;
+                stdin_pipe.flush().await?;
+                drop(stdin_pipe);
+                Ok::<(), std::io::Error>(())
+            }
+            .await;
+
+            if let Err(e) = write_res {
+                let _ = child.kill().await;
+                if cleanup_on_abort {
+                    let _ = cleanup_container_and_volume(docker_bin, &container_name, &volume_name)
+                        .await;
+                }
+                return Err(format!("Failed sending authorization code to agy: {e}"));
+            }
         }
 
-        // Wait for `agy login --no-browser` to complete
-        let wait_res = timeout(LOGIN_COMPLETE_TIMEOUT, async {
+        let wait_limit = if provider_id == CODEX_PROVIDER_ID {
+            CODEX_DEVICE_WAIT_TIMEOUT
+        } else {
+            LOGIN_COMPLETE_TIMEOUT
+        };
+
+        let wait_res = timeout(wait_limit, async {
             let mut drain_buf = Vec::new();
             let _ = stdout.read_to_end(&mut drain_buf).await;
             child.wait().await
@@ -501,69 +680,99 @@ impl LoginSessionManager {
             Ok(Ok(st)) => st,
             Ok(Err(e)) => {
                 let _ = child.kill().await;
-                let _ =
-                    cleanup_container_and_volume(docker_bin, &container_name, &volume_name).await;
-                return Err(format!("Failed waiting for agy login completion: {e}"));
+                if cleanup_on_abort {
+                    let _ = cleanup_container_and_volume(docker_bin, &container_name, &volume_name)
+                        .await;
+                }
+                return Err(format!("Failed waiting for login completion: {e}"));
             }
             Err(_) => {
                 let _ = child.kill().await;
-                let _ =
-                    cleanup_container_and_volume(docker_bin, &container_name, &volume_name).await;
+                if cleanup_on_abort {
+                    let _ = cleanup_container_and_volume(docker_bin, &container_name, &volume_name)
+                        .await;
+                }
                 return Err(
-                    "Timed out completing Google sign-in. Please verify the code and try again."
-                        .to_string(),
+                    "Timed out waiting for sign-in confirmation. Please try again.".to_string(),
                 );
             }
         };
 
         if !status.success() {
-            let _ = cleanup_container_and_volume(docker_bin, &container_name, &volume_name).await;
+            if cleanup_on_abort {
+                let _ =
+                    cleanup_container_and_volume(docker_bin, &container_name, &volume_name).await;
+            }
             return Err(
-                "Sign-in failed inside the isolated container. Check that the authorization code or callback URL is fresh and try again."
+                "Sign-in did not succeed inside the isolated container. Please try again."
                     .to_string(),
             );
         }
 
-        // Verify signed-in email via `docker exec <container> agy login --status`
+        // Verify signed-in account email
         let runner = TokioCommandRunner;
-        let status_out = runner
-            .run(
-                docker_bin,
-                &["exec", &container_name, "agy", "login", "--status"],
-                DOCKER_QUICK_TIMEOUT,
-                MAX_CLI_OUTPUT_BYTES,
-            )
-            .await;
-
-        let email = match status_out {
-            Ok(out) if out.exit_code == 0 => parse_login_status_email(&out.stdout),
-            _ => None,
+        let email = if provider_id == CODEX_PROVIDER_ID {
+            let rpc_out = runner
+                .run_with_stdin_until(
+                    docker_bin,
+                    &["exec", "-i", &container_name, "codex", "app-server", "--stdio"],
+                    CODEX_RPC_PAYLOAD,
+                    has_required_codex_responses,
+                    Duration::from_secs(15),
+                    MAX_CLI_OUTPUT_BYTES,
+                )
+                .await;
+            match rpc_out {
+                Ok(out) => parse_codex_rpc_output(&out.stdout)
+                    .ok()
+                    .map(|p| p.verified_account_id),
+                Err(_) => None,
+            }
+        } else {
+            let status_out = runner
+                .run(
+                    docker_bin,
+                    &["exec", &container_name, "agy", "login", "--status"],
+                    DOCKER_QUICK_TIMEOUT,
+                    MAX_CLI_OUTPUT_BYTES,
+                )
+                .await;
+            match status_out {
+                Ok(out) if out.exit_code == 0 => parse_login_status_email(&out.stdout),
+                _ => None,
+            }
         };
 
         let Some(email) = email else {
-            let _ = cleanup_container_and_volume(docker_bin, &container_name, &volume_name).await;
-            return Err(
-                "Sign-in completed but could not verify the account email via `agy login --status`."
-                    .to_string(),
-            );
+            if cleanup_on_abort {
+                let _ =
+                    cleanup_container_and_volume(docker_bin, &container_name, &volume_name).await;
+            }
+            return Err(format!(
+                "Sign-in completed but could not verify the {provider_id} account identity."
+            ));
         };
 
         Ok(CompletedContainerLogin {
+            provider_id,
             profile_ref: format!("{DOCKER_PROFILE_PREFIX}{container_name}"),
             container_name,
             email,
+            existing_account_id,
         })
     }
 
     pub async fn cancel_login(&self, docker_bin: &str, session_id: &str) -> Result<(), String> {
         if let Some(mut pending) = self.sessions.lock().await.remove(session_id) {
             let _ = pending.child.kill().await;
-            let _ = cleanup_container_and_volume(
-                docker_bin,
-                &pending.container_name,
-                &pending.volume_name,
-            )
-            .await;
+            if pending.cleanup_on_abort {
+                let _ = cleanup_container_and_volume(
+                    docker_bin,
+                    &pending.container_name,
+                    &pending.volume_name,
+                )
+                .await;
+            }
         }
         Ok(())
     }

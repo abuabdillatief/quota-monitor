@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use crate::domain::models::{
     Account, AccountDashboardView, AccountStatus, AppSettings, DashboardState, DashboardSummary,
     ModelGroupView, NextResetSummary, NotificationTrigger, ProviderCapabilities, QuotaSnapshot,
-    RuntimePollStatus, WindowKind,
+    RuntimePollStatus, WindowKind, AUTH_REQUIRED_PREFIX,
 };
 
 pub const EXHAUSTED_THRESHOLD_PCT: f64 = 0.5;
@@ -113,15 +113,43 @@ pub fn classify_quota_levels(
     }
 }
 
+pub fn detect_relogin_reason(account: &Account) -> Option<String> {
+    let err = account.last_error.as_deref()?.trim();
+    if err.is_empty() {
+        return None;
+    }
+    if let Some(stripped) = err.strip_prefix(AUTH_REQUIRED_PREFIX) {
+        let msg = stripped.trim();
+        return Some(if msg.is_empty() {
+            "Session expired or signed out".to_string()
+        } else {
+            msg.to_string()
+        });
+    }
+    let lower = err.to_lowercase();
+    if lower.contains("not signed in")
+        || lower.contains("signed out")
+        || lower.contains("re-login")
+        || lower.contains("token expired")
+        || lower.contains("unauthorized")
+    {
+        return Some(err.to_string());
+    }
+    None
+}
+
 pub fn rollup_account_status(account: &Account, groups: &[ModelGroupView]) -> AccountStatus {
     if !account.monitoring_enabled {
         return AccountStatus::MonitoringUnavailable;
+    }
+    // Priority: NeedsRelogin is NEVER silently hidden as Stale or MonitoringUnavailable
+    if detect_relogin_reason(account).is_some() {
+        return AccountStatus::NeedsRelogin;
     }
     if groups.is_empty() {
         return AccountStatus::MonitoringUnavailable;
     }
     if account.is_currently_active && account.last_error.is_some() {
-        // Keep showing stale if snapshots are stale, otherwise MonitoringUnavailable
         if groups.iter().all(|g| g.status == AccountStatus::Stale) {
             return AccountStatus::Stale;
         }
@@ -153,6 +181,7 @@ pub fn build_dashboard_state(
     let mut waiting_for_reset_accounts = 0usize;
     let mut near_limit_accounts = 0usize;
     let mut stale_or_unavailable_accounts = 0usize;
+    let mut needs_relogin_count = 0usize;
 
     for account in accounts {
         if account.monitoring_enabled {
@@ -227,6 +256,8 @@ pub fn build_dashboard_state(
         }
 
         let status = rollup_account_status(&account, &group_views);
+        let relogin_reason = detect_relogin_reason(&account);
+        let needs_relogin = status == AccountStatus::NeedsRelogin || relogin_reason.is_some();
         let is_stale = status == AccountStatus::Stale
             || group_views.iter().any(|g| g.status == AccountStatus::Stale);
         let has_elapsed_reset_while_inactive = !account.is_currently_active
@@ -244,6 +275,9 @@ pub fn build_dashboard_state(
                 AccountStatus::WaitingForReset | AccountStatus::Exhausted => {
                     waiting_for_reset_accounts += 1;
                 }
+                AccountStatus::NeedsRelogin => {
+                    needs_relogin_count += 1;
+                }
                 AccountStatus::Stale | AccountStatus::MonitoringUnavailable => {
                     stale_or_unavailable_accounts += 1;
                 }
@@ -259,6 +293,8 @@ pub fn build_dashboard_state(
             account,
             status,
             is_stale,
+            needs_relogin,
+            relogin_reason,
             has_elapsed_reset_while_inactive,
             model_groups: group_views,
             next_reset_at_utc,
@@ -283,6 +319,7 @@ pub fn build_dashboard_state(
             waiting_for_reset_accounts,
             near_limit_accounts,
             stale_or_unavailable_accounts,
+            needs_relogin_count,
             next_upcoming_reset: next_global_reset.map(|(_, s)| s),
             last_successful_sync_utc,
             active_cli_account_email: runtime.active_cli_account_email.clone(),

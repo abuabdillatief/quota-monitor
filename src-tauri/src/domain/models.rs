@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_PROVIDER_ID: &str = "agy";
+pub const CODEX_PROVIDER_ID: &str = "codex";
+pub const AUTH_REQUIRED_PREFIX: &str = "AUTH_REQUIRED:";
 pub const DEFAULT_POLLING_INTERVAL_SECS: u64 = 60;
 pub const MIN_POLLING_INTERVAL_SECS: u64 = 15;
 pub const DEFAULT_STALE_THRESHOLD_SECS: u64 = 300;
@@ -118,6 +120,7 @@ pub enum AccountStatus {
     Exhausted,
     Stale,
     MonitoringUnavailable,
+    NeedsRelogin,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -142,6 +145,8 @@ pub struct AccountDashboardView {
     pub account: Account,
     pub status: AccountStatus,
     pub is_stale: bool,
+    pub needs_relogin: bool,
+    pub relogin_reason: Option<String>,
     pub has_elapsed_reset_while_inactive: bool,
     pub model_groups: Vec<ModelGroupView>,
     pub next_reset_at_utc: Option<String>,
@@ -165,6 +170,7 @@ pub struct DashboardSummary {
     pub waiting_for_reset_accounts: usize,
     pub near_limit_accounts: usize,
     pub stale_or_unavailable_accounts: usize,
+    pub needs_relogin_count: usize,
     pub next_upcoming_reset: Option<NextResetSummary>,
     pub last_successful_sync_utc: Option<String>,
     pub active_cli_account_email: Option<String>,
@@ -186,6 +192,8 @@ pub struct AppSettings {
     pub polling_interval_secs: u64,
     pub stale_threshold_secs: u64,
     pub agy_binary_path: Option<String>,
+    #[serde(default)]
+    pub codex_binary_path: Option<String>,
     pub theme: String,
     pub start_at_login: bool,
     pub notifications_enabled: bool,
@@ -197,6 +205,7 @@ impl Default for AppSettings {
             polling_interval_secs: DEFAULT_POLLING_INTERVAL_SECS,
             stale_threshold_secs: DEFAULT_STALE_THRESHOLD_SECS,
             agy_binary_path: None,
+            codex_binary_path: None,
             theme: "system".to_string(),
             start_at_login: false,
             notifications_enabled: true,
@@ -217,6 +226,10 @@ impl AppSettings {
         }
         self.agy_binary_path = self
             .agy_binary_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.codex_binary_path = self
+            .codex_binary_path
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         self

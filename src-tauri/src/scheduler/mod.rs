@@ -10,8 +10,8 @@ use crate::docker::{
     DOCKER_PROFILE_PREFIX,
 };
 use crate::domain::models::{
-    DashboardState, NotificationTrigger, RuntimePollStatus, DEFAULT_PROVIDER_ID,
-    SNAPSHOT_RETENTION_DAYS,
+    DashboardState, NotificationTrigger, RuntimePollStatus, AUTH_REQUIRED_PREFIX,
+    CODEX_PROVIDER_ID, DEFAULT_PROVIDER_ID, SNAPSHOT_RETENTION_DAYS,
 };
 use crate::domain::quota_engine::{build_dashboard_state, evaluate_notifications};
 use crate::providers::{AdapterError, ProviderRegistry};
@@ -103,8 +103,8 @@ impl MonitorCore {
     }
 
     /// Runs one single-flight poll cycle:
-    /// 1. Poll local host `agy`
-    /// 2. Sequentially (1 at a time) poll every enabled Docker container account
+    /// 1. Poll local host `agy` and local host `codex` (for whichever adapters are registered)
+    /// 2. Sequentially (1 at a time) poll every enabled Docker container account (`agy` and `codex`)
     pub async fn poll_once(&self) -> Result<PollOutcome, String> {
         let _guard = self.poll_lock.lock().await;
 
@@ -112,64 +112,85 @@ impl MonitorCore {
             rt.is_polling = true;
         }
 
-        let adapter = self
-            .registry
-            .get(DEFAULT_PROVIDER_ID)
-            .ok_or_else(|| "No agy provider adapter registered".to_string())?;
-
         let now = Utc::now();
         let mut any_success = false;
-        let mut host_error: Option<String> = None;
+        let mut host_errors: Vec<String> = Vec::new();
 
-        // 1. Poll local host `agy`
-        match adapter.poll_active(None).await {
-            Ok(report) => {
-                any_success = true;
-                let _ = self.db.record_verified_poll(&report);
+        // 1. Poll local host CLIs (agy and codex)
+        for provider_id in [DEFAULT_PROVIDER_ID, CODEX_PROVIDER_ID] {
+            let Some(adapter) = self.registry.get(provider_id) else {
+                continue;
+            };
 
-                if let Ok(mut rt) = self.runtime.write() {
-                    rt.last_successful_sync_utc = Some(report.collected_at_utc.clone());
-                    rt.active_cli_account_email = report.email.clone();
-                    rt.active_cli_version = report.cli_version.clone();
-                }
-            }
-            Err(err) => {
-                let err_msg = err.to_string();
-                match &err {
-                    AdapterError::SignedOut => {
-                        let _ = self
-                            .db
-                            .clear_active_for_provider(DEFAULT_PROVIDER_ID, Some(&err_msg));
-                        if let Ok(mut rt) = self.runtime.write() {
-                            rt.active_cli_account_email = None;
+            match adapter.poll_active(None).await {
+                Ok(report) => {
+                    any_success = true;
+                    let _ = self.db.record_verified_poll(&report);
+
+                    if let Ok(mut rt) = self.runtime.write() {
+                        rt.last_successful_sync_utc = Some(report.collected_at_utc.clone());
+                        if provider_id == DEFAULT_PROVIDER_ID {
+                            rt.active_cli_account_email = report.email.clone();
+                            rt.active_cli_version = report.cli_version.clone();
                         }
                     }
-                    AdapterError::IdentityMismatch { .. } => {
-                        // Discard snapshot completely; do not mutate SQLite snapshots
-                    }
-                    _ => {
-                        let _ = self.db.record_poll_error(DEFAULT_PROVIDER_ID, &err_msg);
+                }
+                Err(err) => {
+                    match &err {
+                        AdapterError::SignedOut => {
+                            let auth_msg = format!(
+                                "{AUTH_REQUIRED_PREFIX} Local {provider_id} CLI is signed out — run `{provider_id} login`"
+                            );
+                            let _ = self
+                                .db
+                                .clear_active_for_provider(provider_id, Some(&auth_msg));
+                            if provider_id == DEFAULT_PROVIDER_ID {
+                                if let Ok(mut rt) = self.runtime.write() {
+                                    rt.active_cli_account_email = None;
+                                }
+                            }
+                        }
+                        AdapterError::BinaryNotFound(_) => {
+                            // If optional secondary CLI (like codex) is not installed on host, don't spam global banner
+                            if provider_id == DEFAULT_PROVIDER_ID {
+                                let err_msg = err.to_string();
+                                let _ = self.db.record_poll_error(provider_id, &err_msg);
+                                host_errors.push(err_msg);
+                            }
+                        }
+                        AdapterError::IdentityMismatch { .. } => {
+                            // Discard snapshot completely; do not mutate SQLite snapshots
+                            host_errors.push(err.to_string());
+                        }
+                        _ => {
+                            let err_msg = err.to_string();
+                            let _ = self.db.record_poll_error(provider_id, &err_msg);
+                            host_errors.push(format!("{provider_id}: {err_msg}"));
+                        }
                     }
                 }
-                host_error = Some(err_msg);
             }
         }
 
         // 2. Sequentially poll every enabled Docker-backed account (1 at a time to keep Colima RAM low)
-        let container_accounts: Vec<(String, String)> = self
+        let container_accounts: Vec<(String, String, String)> = self
             .db
             .list_accounts()
             .unwrap_or_default()
             .into_iter()
-            .filter(|a| a.monitoring_enabled && a.provider_id == DEFAULT_PROVIDER_ID)
+            .filter(|a| a.monitoring_enabled)
             .filter_map(|a| {
                 a.profile_ref
                     .filter(|p| p.starts_with(DOCKER_PROFILE_PREFIX))
-                    .map(|p| (a.id, p))
+                    .map(|p| (a.id, a.provider_id, p))
             })
             .collect();
 
-        for (account_id, profile_ref) in container_accounts {
+        for (account_id, provider_id, profile_ref) in container_accounts {
+            let Some(adapter) = self.registry.get(&provider_id) else {
+                continue;
+            };
+
             let mut poll_res = adapter.poll_active(Some(&profile_ref)).await;
 
             // If container is stopped, attempt `docker start <container>` once and retry
@@ -196,13 +217,18 @@ impl MonitorCore {
                     let _ = self.db.record_verified_poll(&report);
                     if let Ok(mut rt) = self.runtime.write() {
                         rt.last_successful_sync_utc = Some(report.collected_at_utc.clone());
-                        if rt.active_cli_version.is_none() {
+                        if provider_id == DEFAULT_PROVIDER_ID && rt.active_cli_version.is_none() {
                             rt.active_cli_version = report.cli_version.clone();
                         }
                     }
                 }
+                Err(AdapterError::SignedOut) => {
+                    let auth_msg = format!(
+                        "{AUTH_REQUIRED_PREFIX} Session expired or signed out in container"
+                    );
+                    let _ = self.db.record_account_poll_error(&account_id, &auth_msg);
+                }
                 Err(AdapterError::IdentityMismatch { .. }) => {
-                    // Discard snapshot; never corrupt SQLite
                     let _ = self.db.record_account_poll_error(
                         &account_id,
                         "Account changed during container poll; snapshot discarded",
@@ -220,19 +246,20 @@ impl MonitorCore {
             let _ = self.db.prune_old_snapshots(SNAPSHOT_RETENTION_DAYS, now);
         }
 
+        let joined_host_err = if host_errors.is_empty() {
+            None
+        } else {
+            Some(host_errors.join(" · "))
+        };
+
         if let Ok(mut rt) = self.runtime.write() {
             rt.is_polling = false;
             if any_success {
                 rt.consecutive_errors = 0;
-                // Only show a global banner error if host failed AND no container accounts succeeded,
-                // or if it's a non-SignedOut host error.
-                rt.last_poll_error = match host_error {
-                    Some(ref e) if !e.contains("Not signed in") => Some(e.clone()),
-                    _ => None,
-                };
+                rt.last_poll_error = joined_host_err;
             } else {
                 rt.consecutive_errors = rt.consecutive_errors.saturating_add(1);
-                rt.last_poll_error = host_error;
+                rt.last_poll_error = joined_host_err;
             }
         }
 

@@ -1,4 +1,11 @@
-import { Activity, CheckCircle2, Clock, RefreshCw, Timer } from "lucide-react";
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  RefreshCw,
+  Timer,
+} from "lucide-react";
 
 import {
   formatDurationMs,
@@ -12,9 +19,15 @@ interface SummaryBarProps {
   summary: DashboardSummary;
   accounts: AccountDashboardView[];
   nowMs: number;
+  onClickNeedsRelogin?: () => void;
 }
 
-export function SummaryBar({ summary, accounts, nowMs }: SummaryBarProps) {
+export function SummaryBar({
+  summary,
+  accounts,
+  nowMs,
+  onClickNeedsRelogin,
+}: SummaryBarProps) {
   const nextReset =
     selectNextUpcomingReset(accounts, nowMs) ?? summary.next_upcoming_reset;
 
@@ -78,6 +91,16 @@ export function SummaryBar({ summary, accounts, nowMs }: SummaryBarProps) {
             </span>
           )}
         </div>
+        {summary.needs_relogin_count > 0 && (
+          <button
+            type="button"
+            onClick={onClickNeedsRelogin}
+            className="mt-1 inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-700 ring-1 ring-rose-500/30 hover:bg-rose-500/25 dark:text-rose-300"
+          >
+            <AlertTriangle className="h-3 w-3" />
+            {summary.needs_relogin_count} need re-login
+          </button>
+        )}
       </div>
 
       <div className="rounded-xl border border-zinc-200/80 bg-white p-3.5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900/70">

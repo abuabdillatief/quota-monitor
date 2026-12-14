@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 
 use quota_monitor_lib::docker::{
-    container_name_from_profile_ref, extract_google_oauth_url, validate_container_name,
-    validate_oauth_url, volume_name_from_container,
+    container_name_from_profile_ref, extract_codex_device_auth, extract_google_oauth_url,
+    validate_container_name, validate_oauth_url, volume_name_from_container,
 };
 use quota_monitor_lib::domain::models::{
     AccountInput, AccountStatus, AppSettings, QuotaSnapshot, RuntimePollStatus,
@@ -18,6 +18,7 @@ use quota_monitor_lib::domain::quota_engine::{
 use quota_monitor_lib::providers::agy::{
     parse_login_status_email, parse_usage_json, validate_binary_path, AgyAdapter,
 };
+use quota_monitor_lib::providers::codex::{parse_codex_rpc_output, CodexAdapter};
 use quota_monitor_lib::providers::runner::{
     CommandOutput, CommandRunner, RunnerError, TokioCommandRunner,
 };
@@ -816,6 +817,184 @@ async fn scheduler_polls_host_and_two_docker_containers_sequentially_keeping_all
         .accounts
         .iter()
         .all(|v| !v.model_groups.is_empty()));
+}
+
+const CODEX_OUT_OF_ORDER_FREE_FIXTURE: &str = concat!(
+    r#"{"id":1,"result":{"userAgent":"codex-cli/0.171.0"}}"#,
+    "\n",
+    r#"{"method":"remoteControl/status/changed","params":{"status":"disabled"}}"#,
+    "\n",
+    r#"{"id":3,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"limitId":"codex","limitName":null,"primary":{"usedPercent":12.5,"windowDurationMins":43200,"resetsAt":1799833578},"secondary":null,"planType":"free"},"rateLimitsByLimitId":{"codex":{"limitId":"codex","limitName":null,"primary":{"usedPercent":12.5,"windowDurationMins":43200,"resetsAt":1799833578},"secondary":null,"planType":"free"}}}}"#,
+    "\n",
+    r#"{"method":"account/updated","params":{}}"#,
+    "\n",
+    r#"{"id":2,"result":{"account":{"type":"chatgpt","email":"Codex.User@Example.com","planType":"free","workspaceName":null},"userId":"user-123","requiresOpenaiAuth":true}}"#,
+    "\n"
+);
+
+const CODEX_DUAL_WINDOW_FIXTURE: &str = concat!(
+    r#"{"id":2,"result":{"account":{"type":"chatgpt","email":"pro@example.com","planType":"plus"},"userId":"user-456"}}"#,
+    "\n",
+    r#"{"id":3,"result":{"rateLimitsByLimitId":{"codex":{"limitId":"codex","limitName":"Codex Plus","primary":{"usedPercent":30,"windowDurationMins":300,"resetsAt":1797250000},"secondary":{"usedPercent":10,"windowDurationMins":10080,"resetsAt":1797800000},"planType":"plus"}}}}"#,
+    "\n"
+);
+
+const CODEX_SIGNED_OUT_FIXTURE: &str = concat!(
+    r#"{"id":1,"result":{"userAgent":"codex-cli/0.171.0"}}"#,
+    "\n",
+    r#"{"id":2,"result":{"account":null,"userId":null,"requiresOpenaiAuth":true}}"#,
+    "\n"
+);
+
+#[test]
+fn codex_rpc_parser_handles_out_of_order_notifications_single_and_dual_windows() {
+    // 1. Out-of-order id=3 before id=2 + notifications + single-bucket 30d Free plan
+    let free = parse_codex_rpc_output(CODEX_OUT_OF_ORDER_FREE_FIXTURE)
+        .expect("free codex rpc should parse");
+    assert_eq!(free.verified_account_id, "codex.user@example.com");
+    assert_eq!(free.groups.len(), 1);
+    assert_eq!(free.groups[0].group_name, "Codex");
+    assert_eq!(free.groups[0].buckets.len(), 1);
+    assert!((free.groups[0].buckets[0].remaining_fraction - 0.875).abs() < 1e-6);
+    assert!(free.groups[0].buckets[0].reset_time_utc.is_some());
+    assert!(free.groups[0]
+        .group_description
+        .as_deref()
+        .unwrap_or("")
+        .contains("30d"));
+
+    // 2. Dual-window Plus plan (5h primary + 7d secondary)
+    let plus =
+        parse_codex_rpc_output(CODEX_DUAL_WINDOW_FIXTURE).expect("plus codex rpc should parse");
+    assert_eq!(plus.verified_account_id, "pro@example.com");
+    assert_eq!(plus.groups[0].group_name, "Codex Plus");
+    assert_eq!(plus.groups[0].buckets.len(), 2);
+    assert!((plus.groups[0].buckets[0].remaining_fraction - 0.70).abs() < 1e-6);
+    assert!((plus.groups[0].buckets[1].remaining_fraction - 0.90).abs() < 1e-6);
+
+    // 3. Signed out (account: null) -> SignedOut
+    assert_eq!(
+        parse_codex_rpc_output(CODEX_SIGNED_OUT_FIXTURE).err(),
+        Some(AdapterError::SignedOut)
+    );
+}
+
+#[tokio::test]
+async fn codex_docker_exec_device_auth_and_needs_relogin_precedence() {
+    // Container name allowlist supports both agy and codex
+    assert!(validate_container_name("qm-codex-a1b2c3d4e5").is_ok());
+    assert_eq!(
+        volume_name_from_container("qm-codex-a1b2c3d4e5").unwrap(),
+        "qm-codex-vol-a1b2c3d4e5"
+    );
+
+    // Device auth parser & OpenAI URL allowlist
+    let device_out = "\x1b[1mOpen https://auth.openai.com/codex/device and enter code: WXYZ-9876\x1b[0m\n";
+    let (url, code) = extract_codex_device_auth(device_out).expect("should parse device auth");
+    assert_eq!(url, "https://auth.openai.com/codex/device");
+    assert_eq!(code, "WXYZ-9876");
+    assert!(validate_oauth_url(&url).is_ok());
+    assert!(validate_oauth_url("https://chatgpt.com/codex/device").is_ok());
+
+    // Codex Docker exec poll + security invariant on args
+    let runner = Arc::new(MockRunner::new(vec![
+        ok_out(CODEX_DUAL_WINDOW_FIXTURE),
+        ok_out("codex-cli 0.171.0\n"),
+    ]));
+    let adapter = Arc::new(
+        CodexAdapter::new(runner.clone(), Some("/usr/local/bin/codex".into()))
+            .with_docker_binary(Some("/opt/homebrew/bin/docker".into())),
+    );
+    let report = adapter
+        .poll_active(Some("docker:qm-codex-work0001"))
+        .await
+        .expect("codex docker poll should succeed");
+    assert_eq!(report.provider_id, "codex");
+    assert_eq!(report.verified_account_id, "pro@example.com");
+    assert_eq!(report.cli_version.as_deref(), Some("0.171.0"));
+
+    let inv = runner.invocations();
+    assert_eq!(
+        inv[0].1,
+        vec!["exec", "-i", "qm-codex-work0001", "codex", "app-server", "--stdio"]
+    );
+    assert_eq!(inv[1].1, vec!["exec", "qm-codex-work0001", "codex", "--version"]);
+
+    // Signed-out Codex container triggers NeedsRelogin status (never hidden as Stale)
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    db.upsert_account(AccountInput {
+        id: None,
+        provider_id: "codex".to_string(),
+        display_name: "Codex Expired".to_string(),
+        verified_account_id: "expired@example.com".to_string(),
+        email: Some("expired@example.com".to_string()),
+        profile_ref: Some("docker:qm-codex-exp00001".to_string()),
+        monitoring_enabled: true,
+        notify_on_5h_reset: true,
+        notify_on_weekly_reset: true,
+        notify_on_available: true,
+        notify_on_low_quota: true,
+        notify_on_monitoring_error: true,
+        notify_on_stale: false,
+    })
+    .unwrap();
+
+    let runner_signed_out = Arc::new(MockRunner::new(vec![
+        // Host codex poll -> signed out
+        ok_out(CODEX_SIGNED_OUT_FIXTURE),
+        // Container codex poll -> signed out
+        ok_out(CODEX_SIGNED_OUT_FIXTURE),
+    ]));
+    let codex_signed_out = Arc::new(
+        CodexAdapter::new(runner_signed_out, Some("/usr/local/bin/codex".into()))
+            .with_docker_binary(Some("/opt/homebrew/bin/docker".into())),
+    );
+    let mut reg = ProviderRegistry::new();
+    reg.register(codex_signed_out);
+    let core = MonitorCore::new(db, Arc::new(reg));
+
+    let outcome = core.poll_once().await.expect("poll completes cleanly");
+    assert_eq!(outcome.state.summary.needs_relogin_count, 1);
+    assert_eq!(outcome.state.accounts[0].status, AccountStatus::NeedsRelogin);
+    assert!(outcome.state.accounts[0].needs_relogin);
+    assert!(outcome.state.accounts[0].relogin_reason.is_some());
+}
+
+/// Live read-only smoke test against the real local `codex` binary (`codex app-server --stdio`).
+#[tokio::test]
+#[ignore]
+async fn live_codex_cli_read_only_poll() {
+    let runner = Arc::new(TokioCommandRunner);
+    let adapter = CodexAdapter::new(runner, None);
+
+    let version = adapter
+        .check_available()
+        .await
+        .expect("local codex --version should succeed");
+    println!("Verified local codex version: {version}");
+
+    let report = adapter
+        .poll_active(None)
+        .await
+        .expect("local read-only codex poll should succeed");
+
+    assert_eq!(report.provider_id, "codex");
+    assert!(!report.verified_account_id.is_empty());
+    assert!(!report.groups.is_empty());
+    println!(
+        "Live Codex poll verified: account={}, groups={}, cli_version={:?}",
+        report.verified_account_id,
+        report.groups.len(),
+        report.cli_version
+    );
+    for g in &report.groups {
+        println!(
+            "  Group: {} ({} buckets) — {:?}",
+            g.group_name,
+            g.buckets.len(),
+            g.group_description
+        );
+    }
 }
 
 /// Live read-only smoke test against the real local `agy` binary.

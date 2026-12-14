@@ -41,6 +41,8 @@ function makeView(
     },
     status: "available",
     is_stale: false,
+    needs_relogin: false,
+    relogin_reason: null,
     has_elapsed_reset_while_inactive: false,
     model_groups: groups,
     next_reset_at_utc: null,

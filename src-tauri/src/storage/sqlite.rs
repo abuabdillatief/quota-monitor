@@ -507,6 +507,25 @@ impl Database {
         Ok(())
     }
 
+    pub fn clear_account_error_and_activate(
+        &self,
+        account_id: &str,
+        verified_email: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        conn.execute(
+            "UPDATE accounts SET
+                last_error = NULL,
+                is_currently_active = 1,
+                email = COALESCE(?2, email),
+                updated_at_utc = ?3
+             WHERE id = ?1",
+            params![account_id, verified_email, now],
+        )?;
+        Ok(())
+    }
+
     /// Returns `(latest_per_group, previous_per_group)` for an account.
     pub fn latest_and_previous_snapshots_for_account(
         &self,
@@ -590,6 +609,9 @@ impl Database {
                 "agy_binary_path" => {
                     settings.agy_binary_path = if v.trim().is_empty() { None } else { Some(v) };
                 }
+                "codex_binary_path" => {
+                    settings.codex_binary_path = if v.trim().is_empty() { None } else { Some(v) };
+                }
                 "theme" => {
                     settings.theme = v;
                 }
@@ -611,12 +633,16 @@ impl Database {
         let mut conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         let tx = conn.transaction()?;
 
-        let pairs: [(&str, String); 6] = [
+        let pairs: [(&str, String); 7] = [
             ("polling_interval_secs", clean.polling_interval_secs.to_string()),
             ("stale_threshold_secs", clean.stale_threshold_secs.to_string()),
             (
                 "agy_binary_path",
                 clean.agy_binary_path.clone().unwrap_or_default(),
+            ),
+            (
+                "codex_binary_path",
+                clean.codex_binary_path.clone().unwrap_or_default(),
             ),
             ("theme", clean.theme.clone()),
             ("start_at_login", clean.start_at_login.to_string()),

@@ -4,7 +4,8 @@ export type AccountStatus =
   | "waiting_for_reset"
   | "exhausted"
   | "stale"
-  | "monitoring_unavailable";
+  | "monitoring_unavailable"
+  | "needs_relogin";
 
 export type WindowKind = "five_hour" | "weekly" | { other: string };
 
@@ -74,6 +75,8 @@ export interface AccountDashboardView {
   account: Account;
   status: AccountStatus;
   is_stale: boolean;
+  needs_relogin: boolean;
+  relogin_reason: string | null;
   has_elapsed_reset_while_inactive: boolean;
   model_groups: ModelGroupView[];
   next_reset_at_utc: string | null;
@@ -95,6 +98,7 @@ export interface DashboardSummary {
   waiting_for_reset_accounts: number;
   near_limit_accounts: number;
   stale_or_unavailable_accounts: number;
+  needs_relogin_count: number;
   next_upcoming_reset: NextResetSummary | null;
   last_successful_sync_utc: string | null;
   active_cli_account_email: string | null;
@@ -114,6 +118,7 @@ export interface AppSettings {
   polling_interval_secs: number;
   stale_threshold_secs: number;
   agy_binary_path: string | null;
+  codex_binary_path: string | null;
   theme: "system" | "dark" | "light";
   start_at_login: boolean;
   notifications_enabled: boolean;
@@ -122,14 +127,18 @@ export interface AppSettings {
 export interface DockerStatus {
   available: boolean;
   image_ready: boolean;
+  codex_image_ready: boolean;
   runtime_info: string | null;
   error: string | null;
 }
 
 export interface StartedContainerLogin {
   session_id: string;
+  provider_id: string;
   container_name: string;
   auth_url: string;
+  device_code: string | null;
+  is_relogin: boolean;
 }
 
 export function isContainerProfile(profileRef: string | null | undefined): boolean {

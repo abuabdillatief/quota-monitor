@@ -22,6 +22,7 @@ const PREVIEW_SETTINGS: AppSettings = {
   polling_interval_secs: 60,
   stale_threshold_secs: 300,
   agy_binary_path: null,
+  codex_binary_path: null,
   theme: "system",
   start_at_login: false,
   notifications_enabled: true,
@@ -35,6 +36,7 @@ const PREVIEW_STATE: DashboardState = {
     waiting_for_reset_accounts: 0,
     near_limit_accounts: 0,
     stale_or_unavailable_accounts: 0,
+    needs_relogin_count: 0,
     next_upcoming_reset: null,
     last_successful_sync_utc: null,
     active_cli_account_email: null,
@@ -109,6 +111,7 @@ export async function checkDockerStatus(): Promise<DockerStatus> {
     return {
       available: false,
       image_ready: false,
+      codex_image_ready: false,
       runtime_info: null,
       error: "Tauri backend required to check Docker status",
     };
@@ -116,16 +119,27 @@ export async function checkDockerStatus(): Promise<DockerStatus> {
   return invoke<DockerStatus>("check_docker_status");
 }
 
-export async function startContainerLogin(): Promise<StartedContainerLogin> {
+export async function startContainerLogin(
+  providerId: string = "agy",
+): Promise<StartedContainerLogin> {
   if (!isTauriRuntime()) {
     throw new Error("Tauri backend required to start container login");
   }
-  return invoke<StartedContainerLogin>("start_container_login");
+  return invoke<StartedContainerLogin>("start_container_login", { providerId });
+}
+
+export async function startContainerRelogin(
+  accountId: string,
+): Promise<StartedContainerLogin> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri backend required to re-login container account");
+  }
+  return invoke<StartedContainerLogin>("start_container_relogin", { accountId });
 }
 
 export async function completeContainerLogin(
   sessionId: string,
-  authCode: string,
+  authCode: string | null,
   displayName: string | null,
 ): Promise<DashboardState> {
   if (!isTauriRuntime()) {

@@ -45,7 +45,7 @@ function QuotaBucketBar({
           >
             {cd.countdownText}
           </span>
-          <span className="font-mono text-xs font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+          <span className="font-mono text-sm font-bold tabular-nums text-zinc-900 dark:text-zinc-50">
             {pct !== null ? `${Math.round(pct)}%` : "—"}
           </span>
         </div>
@@ -107,24 +107,42 @@ export function ModelGroupRow({
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <QuotaBucketBar
-          label="5-hour quota"
-          remainingPct={group.five_hour_remaining_pct}
-          resetAtUtc={group.five_hour_reset_at_utc}
-          isAccountActive={isAccountActive}
-          isStale={isStale}
-          nowMs={nowMs}
-        />
-        <QuotaBucketBar
-          label="7-day quota"
-          remainingPct={group.weekly_remaining_pct}
-          resetAtUtc={group.weekly_reset_at_utc}
-          isAccountActive={isAccountActive}
-          isStale={isStale}
-          nowMs={nowMs}
-        />
-      </div>
+      {(() => {
+        const has5h =
+          group.five_hour_remaining_pct !== null ||
+          group.five_hour_reset_at_utc !== null;
+        const has7d =
+          group.weekly_remaining_pct !== null ||
+          group.weekly_reset_at_utc !== null;
+        const singleBucket = (has5h && !has7d) || (!has5h && has7d);
+
+        return (
+          <div
+            className={`grid grid-cols-1 gap-3 ${singleBucket ? "" : "sm:grid-cols-2"}`}
+          >
+            {(has5h || !has7d) && (
+              <QuotaBucketBar
+                label="5-hour quota"
+                remainingPct={group.five_hour_remaining_pct}
+                resetAtUtc={group.five_hour_reset_at_utc}
+                isAccountActive={isAccountActive}
+                isStale={isStale}
+                nowMs={nowMs}
+              />
+            )}
+            {(has7d || !has5h) && (
+              <QuotaBucketBar
+                label={has5h ? "7-day quota" : "Quota window"}
+                remainingPct={group.weekly_remaining_pct}
+                resetAtUtc={group.weekly_reset_at_utc}
+                isAccountActive={isAccountActive}
+                isStale={isStale}
+                nowMs={nowMs}
+              />
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 }

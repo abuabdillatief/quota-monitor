@@ -102,26 +102,49 @@ export function SettingsView({ settings, onSave }: SettingsViewProps) {
           </label>
         </div>
 
-        <label className="mt-4 block space-y-1 text-xs">
-          <span className="font-medium text-zinc-700 dark:text-zinc-300">
-            Custom <code className="font-mono">agy</code> binary path (optional)
-          </span>
-          <input
-            type="text"
-            placeholder="Auto-detect (~/.local/bin/agy or PATH)"
-            value={draft.agy_binary_path ?? ""}
-            onChange={(e) =>
-              setDraft({
-                ...draft,
-                agy_binary_path: e.target.value.trim() ? e.target.value : null,
-              })
-            }
-            className="w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-950"
-          />
-          <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
-            Executed directly without a shell. Leave blank to auto-detect.
-          </span>
-        </label>
+        <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <label className="block space-y-1 text-xs">
+            <span className="font-medium text-zinc-700 dark:text-zinc-300">
+              Custom <code className="font-mono">agy</code> binary path (optional)
+            </span>
+            <input
+              type="text"
+              placeholder="Auto-detect (~/.local/bin/agy or PATH)"
+              value={draft.agy_binary_path ?? ""}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  agy_binary_path: e.target.value.trim() ? e.target.value : null,
+                })
+              }
+              className="w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-950"
+            />
+            <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              Executed directly without a shell. Leave blank to auto-detect.
+            </span>
+          </label>
+
+          <label className="block space-y-1 text-xs">
+            <span className="font-medium text-zinc-700 dark:text-zinc-300">
+              Custom <code className="font-mono">codex</code> binary path (optional)
+            </span>
+            <input
+              type="text"
+              placeholder="Auto-detect (~/.local/bin/codex or PATH)"
+              value={draft.codex_binary_path ?? ""}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  codex_binary_path: e.target.value.trim() ? e.target.value : null,
+                })
+              }
+              className="w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-950"
+            />
+            <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              Executed directly without a shell via <code className="font-mono">codex app-server --stdio</code>.
+            </span>
+          </label>
+        </div>
       </div>
 
       <div className="rounded-xl border border-zinc-200/90 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900/70">

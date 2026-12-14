@@ -5,6 +5,7 @@ import {
   Check,
   Copy,
   ExternalLink,
+  KeyRound,
   Loader2,
   ShieldCheck,
   X,
@@ -16,8 +17,10 @@ import {
   completeContainerLogin,
   openExternalUrl,
   startContainerLogin,
+  startContainerRelogin,
 } from "../lib/tauri";
 import type {
+  Account,
   DashboardState,
   DockerStatus,
   StartedContainerLogin,
@@ -25,15 +28,19 @@ import type {
 
 interface AddContainerAccountModalProps {
   open: boolean;
+  reloginAccount?: Account | null;
   onClose: () => void;
   onCompleted: (state: DashboardState) => void;
 }
 
 export function AddContainerAccountModal({
   open,
+  reloginAccount = null,
   onClose,
   onCompleted,
 }: AddContainerAccountModalProps) {
+  const isRelogin = Boolean(reloginAccount);
+  const [providerId, setProviderId] = useState<"agy" | "codex">("agy");
   const [dockerStatus, setDockerStatus] = useState<DockerStatus | null>(null);
   const [checkingDocker, setCheckingDocker] = useState(false);
   const [displayName, setDisplayName] = useState("");
@@ -50,7 +57,8 @@ export function AddContainerAccountModal({
     setStatusMessage(null);
     setSession(null);
     setAuthCode("");
-    setDisplayName("");
+    setDisplayName(reloginAccount?.display_name ?? "");
+    setProviderId(reloginAccount?.provider_id === "codex" ? "codex" : "agy");
     setCheckingDocker(true);
     checkDockerStatus()
       .then((st) => setDockerStatus(st))
@@ -58,14 +66,20 @@ export function AddContainerAccountModal({
         setDockerStatus({
           available: false,
           image_ready: false,
+          codex_image_ready: false,
           runtime_info: null,
           error: err instanceof Error ? err.message : String(err),
         }),
       )
       .finally(() => setCheckingDocker(false));
-  }, [open]);
+  }, [open, reloginAccount]);
 
   if (!open) return null;
+
+  const selectedImageReady =
+    providerId === "codex"
+      ? Boolean(dockerStatus?.codex_image_ready)
+      : Boolean(dockerStatus?.image_ready);
 
   const handleClose = async () => {
     if (session) {
@@ -84,13 +98,22 @@ export function AddContainerAccountModal({
   const handleStartSignIn = async () => {
     setError(null);
     setBusy(true);
-    setStatusMessage(
-      dockerStatus?.image_ready
-        ? "Starting isolated container and requesting Google sign-in URL…"
-        : "Building isolated image (~1 min, one-time) and starting sign-in…",
-    );
+    if (isRelogin && reloginAccount) {
+      setStatusMessage(
+        `Starting in-place re-login inside existing ${reloginAccount.display_name} container…`,
+      );
+    } else {
+      setStatusMessage(
+        selectedImageReady
+          ? `Starting isolated ${providerId === "codex" ? "Codex" : "Antigravity"} container and requesting sign-in…`
+          : `Building isolated ${providerId === "codex" ? "Codex" : "Antigravity"} image (~1 min, one-time) and starting sign-in…`,
+      );
+    }
     try {
-      const started = await startContainerLogin();
+      const started =
+        isRelogin && reloginAccount
+          ? await startContainerRelogin(reloginAccount.id)
+          : await startContainerLogin(providerId);
       setSession(started);
       setStatusMessage(null);
     } catch (err) {
@@ -104,6 +127,25 @@ export function AddContainerAccountModal({
   const handleOpenBrowser = async () => {
     if (!session) return;
     setError(null);
+    try {
+      await openExternalUrl(session.auth_url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCopyAndOpenCodex = async () => {
+    if (!session) return;
+    setError(null);
+    if (session.device_code) {
+      try {
+        await navigator.clipboard.writeText(session.device_code);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 2500);
+      } catch {
+        // continue opening browser even if clipboard unavailable
+      }
+    }
     try {
       await openExternalUrl(session.auth_url);
     } catch (err) {
@@ -127,12 +169,16 @@ export function AddContainerAccountModal({
     if (!session) return;
     setError(null);
     setBusy(true);
-    setStatusMessage("Verifying account and fetching initial quota…");
+    setStatusMessage(
+      session.provider_id === "codex"
+        ? "Waiting for OpenAI device approval & fetching initial quota…"
+        : "Verifying account and fetching initial quota…",
+    );
     try {
       const updated = await completeContainerLogin(
         session.session_id,
-        authCode,
-        displayName.trim() || null,
+        session.provider_id === "codex" ? null : authCode,
+        isRelogin ? null : displayName.trim() || null,
       );
       setSession(null);
       setAuthCode("");
@@ -142,7 +188,6 @@ export function AddContainerAccountModal({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setStatusMessage(null);
-      // Session is consumed on completion attempt; reset to step 1 so user can retry cleanly
       setSession(null);
     } finally {
       setBusy(false);
@@ -159,18 +204,32 @@ export function AddContainerAccountModal({
       <div className="w-full max-w-lg rounded-2xl border border-zinc-200 bg-white p-5 shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-500/15 text-sky-600 ring-1 ring-sky-500/30 dark:text-sky-400">
-              <Box className="h-4.5 w-4.5" />
+            <div
+              className={`flex h-9 w-9 items-center justify-center rounded-xl ring-1 ${
+                isRelogin
+                  ? "bg-rose-500/15 text-rose-600 ring-rose-500/30 dark:text-rose-400"
+                  : "bg-sky-500/15 text-sky-600 ring-sky-500/30 dark:text-sky-400"
+              }`}
+            >
+              {isRelogin ? (
+                <KeyRound className="h-4.5 w-4.5" />
+              ) : (
+                <Box className="h-4.5 w-4.5" />
+              )}
             </div>
             <div>
               <h2
                 id="add-container-title"
                 className="text-sm font-semibold text-zinc-900 dark:text-zinc-50"
               >
-                Add Isolated Account
+                {isRelogin && reloginAccount
+                  ? `Re-login — ${reloginAccount.display_name}`
+                  : "Add Isolated Account"}
               </h2>
               <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                Runs <code className="font-mono">agy</code> in its own container (~2 MiB idle RAM) for live monitoring
+                {isRelogin
+                  ? "Re-authenticates in place without losing account settings or quota history"
+                  : "Runs in its own isolated container (~2 MiB idle RAM) for live monitoring"}
               </p>
             </div>
           </div>
@@ -211,9 +270,11 @@ export function AddContainerAccountModal({
                   {dockerStatus.runtime_info ? ` · ${dockerStatus.runtime_info}` : ""}
                 </span>
                 <span className="font-mono text-[11px]">
-                  {dockerStatus.image_ready
-                    ? "Base image ready"
-                    : "Will build image (~1 min, one-time)"}
+                  {isRelogin
+                    ? "Existing container"
+                    : selectedImageReady
+                      ? "Base image ready"
+                      : "Will build image (~1 min, one-time)"}
                 </span>
               </div>
             )
@@ -235,22 +296,57 @@ export function AddContainerAccountModal({
 
           {!session ? (
             <div className="space-y-3">
-              <label className="block space-y-1 text-xs">
-                <span className="font-medium text-zinc-700 dark:text-zinc-300">
-                  Account label (optional)
-                </span>
-                <input
-                  type="text"
-                  placeholder="e.g. Work Pro, Personal Ultra"
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  disabled={busy}
-                  className="w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
-                />
-                <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                  Leave blank to use the verified email prefix automatically.
-                </span>
-              </label>
+              {!isRelogin && (
+                <div className="space-y-1.5 text-xs">
+                  <span className="font-medium text-zinc-700 dark:text-zinc-300">
+                    CLI Provider
+                  </span>
+                  <div className="grid grid-cols-2 gap-2">
+                    {(
+                      [
+                        ["agy", "Antigravity (agy)", "Google OAuth"],
+                        ["codex", "Codex (codex)", "OpenAI Device Auth"],
+                      ] as const
+                    ).map(([id, label, sub]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setProviderId(id)}
+                        className={`rounded-xl border px-3 py-2 text-left transition-colors ${
+                          providerId === id
+                            ? "border-sky-500 bg-sky-500/10 text-zinc-900 dark:text-zinc-50"
+                            : "border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400"
+                        }`}
+                      >
+                        <div className="font-semibold">{label}</div>
+                        <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                          {sub}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {!isRelogin && (
+                <label className="block space-y-1 text-xs">
+                  <span className="font-medium text-zinc-700 dark:text-zinc-300">
+                    Account label (optional)
+                  </span>
+                  <input
+                    type="text"
+                    placeholder="e.g. Work Pro, Personal Ultra"
+                    value={displayName}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                    disabled={busy}
+                    className="w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                  />
+                  <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    Leave blank to use the verified email prefix automatically.
+                  </span>
+                </label>
+              )}
 
               <div className="flex justify-end gap-2 pt-1">
                 <button
@@ -268,10 +364,73 @@ export function AddContainerAccountModal({
                   className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-sky-500 disabled:opacity-50"
                 >
                   {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  Start Google Sign-In
+                  {providerId === "codex"
+                    ? "Start OpenAI Sign-In"
+                    : "Start Google Sign-In"}
                 </button>
               </div>
             </div>
+          ) : session.provider_id === "codex" ? (
+            <form onSubmit={handleCompleteSignIn} className="space-y-3.5">
+              <div className="rounded-xl border border-violet-500/30 bg-violet-500/8 p-4 text-center dark:bg-violet-500/10">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-violet-700 dark:text-violet-300">
+                  One-time Device Code
+                </div>
+                <div className="mt-1.5 font-mono text-2xl font-bold tracking-widest text-zinc-900 select-all dark:text-zinc-50">
+                  {session.device_code ?? "—"}
+                </div>
+                <p className="mt-2 text-[11px] text-zinc-600 dark:text-zinc-400">
+                  Open OpenAI sign-in, paste this code, approve access, then click{" "}
+                  <strong>Check & Complete Sign-In</strong> below.
+                </p>
+                <div className="mt-3 flex flex-wrap justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleCopyAndOpenCodex}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-violet-500"
+                  >
+                    {copied ? (
+                      <>
+                        <Check className="h-3.5 w-3.5" />
+                        Code Copied · Browser Opened
+                      </>
+                    ) : (
+                      <>
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        Copy Code & Open OpenAI Sign-In
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCopyUrl}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                    Copy URL
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={handleClose}
+                  disabled={busy}
+                  className="rounded-lg border border-zinc-300 px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  Check & Complete Sign-In
+                </button>
+              </div>
+            </form>
           ) : (
             <form onSubmit={handleCompleteSignIn} className="space-y-3">
               <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-3 text-xs dark:border-zinc-800 dark:bg-zinc-950/60">
