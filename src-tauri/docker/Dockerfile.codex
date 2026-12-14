@@ -2,11 +2,20 @@ FROM ubuntu:24.04
 RUN apt-get update \
   && apt-get install -y --no-install-recommends curl ca-certificates \
   && rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL --retry 3 https://chatgpt.com/codex/install.sh -o /tmp/codex-install.sh \
-  && CODEX_INSTALL_DIR=/usr/local/bin sh /tmp/codex-install.sh \
-  && rm -f /tmp/codex-install.sh \
+RUN ARCH="$(uname -m)" \
+  && case "$ARCH" in \
+       aarch64|arm64) TARGET="aarch64-unknown-linux-musl" ;; \
+       x86_64|amd64)  TARGET="x86_64-unknown-linux-musl" ;; \
+       *) echo "Unsupported arch: $ARCH" >&2; exit 1 ;; \
+     esac \
+  && URL="https://github.com/openai/codex/releases/latest/download/codex-${TARGET}.tar.gz" \
+  && curl -fSL --retry 5 --retry-delay 3 --retry-all-errors -C - "$URL" -o /tmp/codex.tar.gz \
+  && tar -xzf /tmp/codex.tar.gz -C /tmp \
+  && mv "/tmp/codex-${TARGET}" /usr/local/bin/codex \
+  && chmod +x /usr/local/bin/codex \
+  && rm -f /tmp/codex.tar.gz \
   && mkdir -p /var/lib/codex \
   && /usr/local/bin/codex --version
 ENV CODEX_HOME="/var/lib/codex"
-ENV PATH="/usr/local/bin:/root/.local/bin:${PATH}"
+ENV PATH="/usr/local/bin:${PATH}"
 CMD ["sleep", "infinity"]
