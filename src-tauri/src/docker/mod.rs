@@ -118,15 +118,41 @@ pub fn extract_codex_device_auth(text: &str) -> Option<(String, String)> {
     Some((url, code))
 }
 
-/// Strictly validates that an external URL opened from the app is an allowed OAuth / device-auth URL.
+/// Extracts an untruncated Google/Antigravity account verification URL from login error output,
+/// ignoring the initial `https://accounts.google.com/o/oauth2/auth` sign-in URL.
+pub fn extract_verification_url(text: &str) -> Option<String> {
+    let ansi_re = Regex::new(r"\x1b\[[0-9;]*[a-zA-Z]").ok()?;
+    let clean = ansi_re.replace_all(text, "");
+    let url_re = Regex::new(
+        r#"https://(?:accounts\.google\.com|myaccount\.google\.com|antigravity\.google)[^\s"'<>)]+"#,
+    )
+    .ok()?;
+
+    for m in url_re.find_iter(&clean) {
+        let candidate = m
+            .as_str()
+            .trim_end_matches(['.', ',', ')', '"', '\'', ';']);
+        if candidate.starts_with("https://accounts.google.com/o/oauth2/auth") {
+            continue;
+        }
+        if !candidate.is_empty() {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+/// Strictly validates that an external URL opened from the app is an allowed OAuth / verification URL.
 pub fn validate_oauth_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     let allowed = trimmed.starts_with("https://accounts.google.com/")
+        || trimmed.starts_with("https://myaccount.google.com/")
+        || trimmed.starts_with("https://antigravity.google/")
         || trimmed.starts_with("https://auth.openai.com/")
         || trimmed.starts_with("https://chatgpt.com/");
     if !allowed {
         return Err(
-            "Only https://accounts.google.com/, https://auth.openai.com/, or https://chatgpt.com/ URLs may be opened"
+            "Only Google, Antigravity, or OpenAI sign-in/verification HTTPS URLs may be opened"
                 .to_string(),
         );
     }
@@ -139,6 +165,7 @@ pub fn validate_oauth_url(url: &str) -> Result<(), String> {
 /// Sanitizes CLI stdout/stderr from a failed container login so the user sees the real
 /// human-readable error and exit code while redacting secrets/tokens inline (without
 /// dropping lines that contain normal URLs or filesystem paths).
+/// If a Google/Antigravity verification URL is present, appends `\nVERIFY_URL:<full_url>` untruncated.
 pub fn sanitize_login_error(stdout: &str, stderr: &str, exit_code: Option<i32>) -> String {
     let ansi_re = Regex::new(r"\x1b\[[0-9;]*[a-zA-Z]").expect("valid ansi regex");
     let jwt_re = Regex::new(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+)?")
@@ -148,6 +175,11 @@ pub fn sanitize_login_error(stdout: &str, stderr: &str, exit_code: Option<i32>) 
             .expect("valid kv secret regex");
     let bearer_re = Regex::new(r"(?i)\b(Bearer)\s+[^\s]+").expect("valid bearer regex");
     let google_token_re = Regex::new(r"\bya29\.[A-Za-z0-9_\-]+").expect("valid google token regex");
+
+    // Extract any full verification URL BEFORE redacting/truncating error text
+    let verify_url = extract_verification_url(stderr)
+        .or_else(|| extract_verification_url(stdout))
+        .filter(|u| validate_oauth_url(u).is_ok());
 
     let mut clean_lines: Vec<String> = Vec::new();
     // Prefer stderr lines first, then stdout lines
@@ -169,8 +201,20 @@ pub fn sanitize_login_error(stdout: &str, stderr: &str, exit_code: Option<i32>) 
                 continue;
             }
 
+            // Strip the extracted verification URL from the prose line so it reads cleanly
+            let without_verify = if let Some(ref vurl) = verify_url {
+                let parens = format!("({vurl})");
+                trimmed
+                    .replace(&parens, "")
+                    .replace(vurl.as_str(), "")
+                    .trim()
+                    .to_string()
+            } else {
+                trimmed.to_string()
+            };
+
             // Redact sensitive tokens/codes inline rather than dropping the entire line
-            let redacted = jwt_re.replace_all(trimmed, "[redacted]");
+            let redacted = jwt_re.replace_all(&without_verify, "[redacted]");
             let redacted = kv_secret_re.replace_all(&redacted, "$1=[redacted]");
             let redacted = bearer_re.replace_all(&redacted, "$1 [redacted]");
             let redacted = google_token_re.replace_all(&redacted, "[redacted]");
@@ -229,6 +273,11 @@ pub fn sanitize_login_error(stdout: &str, stderr: &str, exit_code: Option<i32>) 
             || lower_all.contains("not allowed"));
     if is_codex_device_disabled {
         msg.push_str(" (Check ChatGPT Settings -> Security -> Device code auth for Codex)");
+    }
+
+    if let Some(vurl) = verify_url {
+        msg.push_str("\nVERIFY_URL:");
+        msg.push_str(&vurl);
     }
 
     msg

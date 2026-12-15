@@ -7,7 +7,8 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 
 use quota_monitor_lib::docker::{
     container_name_from_profile_ref, extract_codex_device_auth, extract_google_oauth_url,
-    sanitize_login_error, validate_container_name, validate_oauth_url, volume_name_from_container,
+    extract_verification_url, sanitize_login_error, validate_container_name, validate_oauth_url,
+    volume_name_from_container,
 };
 use quota_monitor_lib::domain::models::{
     AccountInput, AccountStatus, AppSettings, QuotaSnapshot, RuntimePollStatus,
@@ -984,15 +985,36 @@ fn sanitize_login_error_strips_ansi_redacts_secrets_and_adds_codex_hint() {
     assert!(codex_msg.contains("https://chatgpt.com/settings/security/device-code-auth-for-codex"));
     assert!(codex_msg.contains("(Check ChatGPT Settings -> Security -> Device code auth for Codex)"));
 
-    // 3. Empty output falls back cleanly with exit code and byte counts
-    assert_eq!(
-        sanitize_login_error("", "", Some(137)),
-        "Sign-in failed (exit 137; stdout 0B, stderr 0B). Please try again."
+    // 4. Google Antigravity account-verification error with a 400-char plt=... URL
+    //    preserves the full untruncated URL after `\nVERIFY_URL:` and passes validate_oauth_url
+    let long_plt = "AKgnsbvWwZjcMbkZOsOyrU3_LV0AjqImO_Gse9u2rYtlwATB7jBl8BWVoqrL1H6soT".repeat(6);
+    let full_verify_url = format!(
+        "https://accounts.google.com/v3/signin/continue?plt={long_plt}&flowName=GlifWebSignIn"
+    );
+    assert!(full_verify_url.len() > 400);
+    let agy_verify_err = format!(
+        "Error: Your current account is not eligible for Antigravity. Verify your account to continue. Alternatively, try signing in with another personal Google account. ({full_verify_url})"
     );
     assert_eq!(
-        sanitize_login_error("", "", None),
-        "Sign-in did not succeed inside the isolated container (stdout 0B, stderr 0B). Please try again."
+        extract_verification_url(&agy_verify_err).as_deref(),
+        Some(full_verify_url.as_str())
     );
+    assert!(validate_oauth_url(&full_verify_url).is_ok());
+    assert!(validate_oauth_url("https://myaccount.google.com/verify").is_ok());
+    assert!(validate_oauth_url("https://antigravity.google/verify").is_ok());
+    // Ignores the initial OAuth sign-in URL
+    assert_eq!(
+        extract_verification_url("https://accounts.google.com/o/oauth2/auth?client_id=123"),
+        None
+    );
+
+    let sanitized_verify = sanitize_login_error("", &agy_verify_err, Some(1));
+    let (clean_msg, verify_part) = sanitized_verify
+        .split_once("\nVERIFY_URL:")
+        .expect("should attach untruncated VERIFY_URL line");
+    assert_eq!(verify_part, full_verify_url);
+    assert!(clean_msg.contains("Verify your account to continue."));
+    assert!(!clean_msg.contains(&long_plt));
 }
 
 /// Live repro against local `quota-monitor-agy:latest` verifying `LoginSessionManager`

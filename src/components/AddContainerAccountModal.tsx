@@ -7,10 +7,13 @@ import {
   ExternalLink,
   KeyRound,
   Loader2,
+  RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   X,
 } from "lucide-react";
 
+import { parseLoginError } from "../lib/loginError";
 import {
   cancelContainerLogin,
   checkDockerStatus,
@@ -50,6 +53,7 @@ export function AddContainerAccountModal({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copiedVerify, setCopiedVerify] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -80,6 +84,26 @@ export function AddContainerAccountModal({
     providerId === "codex"
       ? Boolean(dockerStatus?.codex_image_ready)
       : Boolean(dockerStatus?.image_ready);
+
+  const parsedError = error ? parseLoginError(error) : null;
+
+  const handleOpenVerifyUrl = async (url: string) => {
+    try {
+      await openExternalUrl(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCopyVerifyUrl = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedVerify(true);
+      setTimeout(() => setCopiedVerify(false), 2500);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   const handleClose = async () => {
     if (session) {
@@ -280,12 +304,63 @@ export function AddContainerAccountModal({
             )
           )}
 
-          {error && (
-            <div className="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-800 dark:text-rose-200">
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
-              <span className="break-words">{error}</span>
-            </div>
-          )}
+          {parsedError &&
+            (parsedError.verifyUrl ? (
+              <div className="space-y-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs text-amber-950 dark:border-amber-400/30 dark:bg-amber-500/12 dark:text-amber-100">
+                <div className="flex items-start gap-2">
+                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <div className="min-w-0 flex-1">
+                    <div className="font-semibold">
+                      Account Verification Required
+                    </div>
+                    <p className="mt-0.5 break-words text-amber-900/90 dark:text-amber-200/90">
+                      {parsedError.message}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => handleOpenVerifyUrl(parsedError.verifyUrl!)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-amber-500"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    Open Verification Page
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyVerifyUrl(parsedError.verifyUrl!)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-white/80 px-3 py-1.5 text-xs font-medium text-amber-950 hover:bg-white dark:bg-zinc-900/70 dark:text-amber-100 dark:hover:bg-zinc-900"
+                  >
+                    {copiedVerify ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-emerald-500" />
+                        Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" />
+                        Copy Verification Link
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleStartSignIn}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-sky-500 disabled:opacity-50"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    I&apos;ve Verified — Retry Sign-In
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-800 dark:text-rose-200">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
+                <span className="break-words">{parsedError.message}</span>
+              </div>
+            ))}
 
           {statusMessage && (
             <div className="flex items-center gap-2 rounded-xl border border-sky-500/25 bg-sky-500/10 px-3 py-2.5 text-xs text-sky-800 dark:text-sky-200">
