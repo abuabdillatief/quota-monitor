@@ -7,7 +7,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 
 use quota_monitor_lib::docker::{
     container_name_from_profile_ref, extract_codex_device_auth, extract_google_oauth_url,
-    validate_container_name, validate_oauth_url, volume_name_from_container,
+    sanitize_login_error, validate_container_name, validate_oauth_url, volume_name_from_container,
 };
 use quota_monitor_lib::domain::models::{
     AccountInput, AccountStatus, AppSettings, QuotaSnapshot, RuntimePollStatus,
@@ -958,6 +958,43 @@ async fn codex_docker_exec_device_auth_and_needs_relogin_precedence() {
     assert_eq!(outcome.state.accounts[0].status, AccountStatus::NeedsRelogin);
     assert!(outcome.state.accounts[0].needs_relogin);
     assert!(outcome.state.accounts[0].relogin_reason.is_some());
+}
+
+#[test]
+fn sanitize_login_error_strips_ansi_redacts_secrets_and_adds_codex_hint() {
+    // 1. Strips ANSI codes, redacts tokens/auth codes, preserves human-readable error & exit code
+    let stderr = concat!(
+        "\x1b[31mError: invalid_grant: Token has been expired or revoked.\x1b[0m\n",
+        "Authorization: Bearer ya29.supersecretvalue\n",
+        "access_token=eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        "http://localhost:8080/callback?code=4/0Asecretcode123456\n",
+        "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdef1234567890\n"
+    );
+    let msg = sanitize_login_error("", stderr, Some(1));
+    assert_eq!(
+        msg,
+        "Sign-in failed (exit 1): Error: invalid_grant: Token has been expired or revoked."
+    );
+    assert!(!msg.contains("ya29."));
+    assert!(!msg.contains("eyJ"));
+    assert!(!msg.contains("code="));
+    assert!(!msg.contains("\x1b["));
+
+    // 2. Codex device-code disabled error appends helpful ChatGPT Settings hint
+    let codex_err = "Device code auth is not enabled for this workspace.";
+    let codex_msg = sanitize_login_error("", codex_err, Some(1));
+    assert!(codex_msg.contains("Sign-in failed (exit 1): Device code auth is not enabled"));
+    assert!(codex_msg.contains("(Check ChatGPT Settings -> Security -> Device code auth for Codex)"));
+
+    // 3. Empty output falls back cleanly with exit code
+    assert_eq!(
+        sanitize_login_error("", "", Some(137)),
+        "Sign-in failed (exit 137). Please try again."
+    );
+    assert_eq!(
+        sanitize_login_error("", "", None),
+        "Sign-in did not succeed inside the isolated container. Please try again."
+    );
 }
 
 /// Live read-only smoke test against the real local `codex` binary (`codex app-server --stdio`).

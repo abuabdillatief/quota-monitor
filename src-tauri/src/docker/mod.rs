@@ -6,7 +6,7 @@ use std::time::Duration;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -28,7 +28,8 @@ const DOCKER_QUICK_TIMEOUT: Duration = Duration::from_secs(10);
 const DOCKER_BUILD_TIMEOUT: Duration = Duration::from_secs(300);
 const LOGIN_URL_TIMEOUT: Duration = Duration::from_secs(15);
 const LOGIN_COMPLETE_TIMEOUT: Duration = Duration::from_secs(25);
-const CODEX_DEVICE_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
+const CODEX_DEVICE_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+const LOGIN_LOG_CAP_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DockerStatus {
@@ -133,6 +134,113 @@ pub fn validate_oauth_url(url: &str) -> Result<(), String> {
         return Err("URL contains invalid characters".to_string());
     }
     Ok(())
+}
+
+/// Sanitizes CLI stdout/stderr from a failed container login so the user sees the real
+/// human-readable error and exit code without ever leaking tokens, auth codes, or ANSI noise.
+pub fn sanitize_login_error(stdout: &str, stderr: &str, exit_code: Option<i32>) -> String {
+    let ansi_re = Regex::new(r"\x1b\[[0-9;]*[a-zA-Z]").expect("valid ansi regex");
+    let token_like_re = Regex::new(r"(?:[A-Za-z0-9_\-/+=.]{48,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})").expect("valid token regex");
+
+    let sensitive_markers = [
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "code=",
+        "authorization:",
+        "bearer ",
+        "client_secret",
+    ];
+
+    let mut clean_lines: Vec<String> = Vec::new();
+    // Prefer stderr lines first, then stdout lines
+    for source in [stderr, stdout] {
+        let stripped = ansi_re.replace_all(source, "");
+        for raw_line in stripped.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let lower = line.to_lowercase();
+            if sensitive_markers.iter().any(|m| lower.contains(m)) {
+                continue;
+            }
+            if token_like_re.is_match(line) {
+                continue;
+            }
+            // Skip boilerplate instruction prompts that are not error details
+            if lower.starts_with("open this url")
+                || lower.starts_with("paste the authorization code")
+            {
+                continue;
+            }
+            if !clean_lines.iter().any(|existing| existing == line) {
+                clean_lines.push(line.to_string());
+            }
+        }
+    }
+
+    let detail = if clean_lines.is_empty() {
+        None
+    } else {
+        // Keep up to the first 2 concise lines (capped at 240 chars)
+        let joined = clean_lines
+            .iter()
+            .take(2)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" — ");
+        let truncated = if joined.chars().count() > 240 {
+            let mut s: String = joined.chars().take(239).collect();
+            s.push('…');
+            s
+        } else {
+            joined
+        };
+        Some(truncated)
+    };
+
+    let mut msg = match (exit_code, detail) {
+        (Some(code), Some(d)) => format!("Sign-in failed (exit {code}): {d}"),
+        (None, Some(d)) => format!("Sign-in failed: {d}"),
+        (Some(code), None) => format!("Sign-in failed (exit {code}). Please try again."),
+        (None, None) => {
+            "Sign-in did not succeed inside the isolated container. Please try again.".to_string()
+        }
+    };
+
+    let lower_all = format!("{stderr}\n{stdout}").to_lowercase();
+    let is_codex_device_disabled = lower_all.contains("device")
+        && (lower_all.contains("not enabled")
+            || lower_all.contains("disabled")
+            || lower_all.contains("unauthorized")
+            || lower_all.contains("forbidden")
+            || lower_all.contains("not allowed"));
+    if is_codex_device_disabled {
+        msg.push_str(" (Check ChatGPT Settings -> Security -> Device code auth for Codex)");
+    }
+
+    msg
+}
+
+async fn read_stream_capped<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> String {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 2048];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(out.len());
+                if remaining > 0 {
+                    out.extend_from_slice(&buf[..n.min(remaining)]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
 }
 
 pub fn resolve_docker_binary(custom_path: Option<&str>) -> Result<String, String> {
@@ -371,6 +479,7 @@ struct PendingLogin {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
+    stderr: Option<ChildStderr>,
 }
 
 #[derive(Default)]
@@ -506,6 +615,7 @@ impl LoginSessionManager {
         };
 
         let stdin = child.stdin.take();
+        let stderr = child.stderr.take();
         let mut stdout = match child.stdout.take() {
             Some(s) => s,
             None => {
@@ -579,6 +689,7 @@ impl LoginSessionManager {
             child,
             stdin,
             stdout,
+            stderr,
         };
         self.sessions.lock().await.insert(session_id.clone(), pending);
 
@@ -613,7 +724,8 @@ impl LoginSessionManager {
             existing_account_id,
             mut child,
             stdin,
-            mut stdout,
+            stdout,
+            stderr,
         } = pending;
 
         if provider_id == DEFAULT_PROVIDER_ID {
@@ -670,14 +782,21 @@ impl LoginSessionManager {
         };
 
         let wait_res = timeout(wait_limit, async {
-            let mut drain_buf = Vec::new();
-            let _ = stdout.read_to_end(&mut drain_buf).await;
-            child.wait().await
+            let stdout_fut = read_stream_capped(stdout, LOGIN_LOG_CAP_BYTES);
+            let stderr_fut = async {
+                match stderr {
+                    Some(err_pipe) => read_stream_capped(err_pipe, LOGIN_LOG_CAP_BYTES).await,
+                    None => String::new(),
+                }
+            };
+            let (out_str, err_str, status_res) =
+                tokio::join!(stdout_fut, stderr_fut, child.wait());
+            status_res.map(|st| (st, out_str, err_str))
         })
         .await;
 
-        let status = match wait_res {
-            Ok(Ok(st)) => st,
+        let (status, out_str, err_str) = match wait_res {
+            Ok(Ok(tuple)) => tuple,
             Ok(Err(e)) => {
                 let _ = child.kill().await;
                 if cleanup_on_abort {
@@ -703,10 +822,7 @@ impl LoginSessionManager {
                 let _ =
                     cleanup_container_and_volume(docker_bin, &container_name, &volume_name).await;
             }
-            return Err(
-                "Sign-in did not succeed inside the isolated container. Please try again."
-                    .to_string(),
-            );
+            return Err(sanitize_login_error(&out_str, &err_str, status.code()));
         }
 
         // Verify signed-in account email
