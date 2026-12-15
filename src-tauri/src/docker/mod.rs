@@ -137,45 +137,50 @@ pub fn validate_oauth_url(url: &str) -> Result<(), String> {
 }
 
 /// Sanitizes CLI stdout/stderr from a failed container login so the user sees the real
-/// human-readable error and exit code without ever leaking tokens, auth codes, or ANSI noise.
+/// human-readable error and exit code while redacting secrets/tokens inline (without
+/// dropping lines that contain normal URLs or filesystem paths).
 pub fn sanitize_login_error(stdout: &str, stderr: &str, exit_code: Option<i32>) -> String {
     let ansi_re = Regex::new(r"\x1b\[[0-9;]*[a-zA-Z]").expect("valid ansi regex");
-    let token_like_re = Regex::new(r"(?:[A-Za-z0-9_\-/+=.]{48,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})").expect("valid token regex");
-
-    let sensitive_markers = [
-        "access_token",
-        "refresh_token",
-        "id_token",
-        "code=",
-        "authorization:",
-        "bearer ",
-        "client_secret",
-    ];
+    let jwt_re = Regex::new(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+)?")
+        .expect("valid jwt regex");
+    let kv_secret_re =
+        Regex::new(r#"(?i)\b(access_token|refresh_token|id_token|client_secret|code)=[^\s&"'`)]+"#)
+            .expect("valid kv secret regex");
+    let bearer_re = Regex::new(r"(?i)\b(Bearer)\s+[^\s]+").expect("valid bearer regex");
+    let google_token_re = Regex::new(r"\bya29\.[A-Za-z0-9_\-]+").expect("valid google token regex");
 
     let mut clean_lines: Vec<String> = Vec::new();
     // Prefer stderr lines first, then stdout lines
     for source in [stderr, stdout] {
         let stripped = ansi_re.replace_all(source, "");
         for raw_line in stripped.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-            let lower = line.to_lowercase();
-            if sensitive_markers.iter().any(|m| lower.contains(m)) {
-                continue;
-            }
-            if token_like_re.is_match(line) {
-                continue;
-            }
-            // Skip boilerplate instruction prompts that are not error details
+            let lower = trimmed.to_lowercase();
+            // Skip boilerplate instruction/welcome lines that are not error details
             if lower.starts_with("open this url")
                 || lower.starts_with("paste the authorization code")
+                || lower.starts_with("welcome to codex")
+                || lower.starts_with("continue only if you started")
+                || lower.starts_with("authorization:")
             {
                 continue;
             }
-            if !clean_lines.iter().any(|existing| existing == line) {
-                clean_lines.push(line.to_string());
+
+            // Redact sensitive tokens/codes inline rather than dropping the entire line
+            let redacted = jwt_re.replace_all(trimmed, "[redacted]");
+            let redacted = kv_secret_re.replace_all(&redacted, "$1=[redacted]");
+            let redacted = bearer_re.replace_all(&redacted, "$1 [redacted]");
+            let redacted = google_token_re.replace_all(&redacted, "[redacted]");
+            let line = redacted.trim().to_string();
+
+            if line.is_empty() || line == "[redacted]" {
+                continue;
+            }
+            if !clean_lines.iter().any(|existing| existing == &line) {
+                clean_lines.push(line);
             }
         }
     }
@@ -183,15 +188,15 @@ pub fn sanitize_login_error(stdout: &str, stderr: &str, exit_code: Option<i32>) 
     let detail = if clean_lines.is_empty() {
         None
     } else {
-        // Keep up to the first 2 concise lines (capped at 240 chars)
+        // Keep up to the first 2 concise lines (capped at 280 chars)
         let joined = clean_lines
             .iter()
             .take(2)
             .cloned()
             .collect::<Vec<_>>()
             .join(" — ");
-        let truncated = if joined.chars().count() > 240 {
-            let mut s: String = joined.chars().take(239).collect();
+        let truncated = if joined.chars().count() > 280 {
+            let mut s: String = joined.chars().take(279).collect();
             s.push('…');
             s
         } else {

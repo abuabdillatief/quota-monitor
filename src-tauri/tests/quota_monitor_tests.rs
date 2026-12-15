@@ -962,28 +962,26 @@ async fn codex_docker_exec_device_auth_and_needs_relogin_precedence() {
 
 #[test]
 fn sanitize_login_error_strips_ansi_redacts_secrets_and_adds_codex_hint() {
-    // 1. Strips ANSI codes, redacts tokens/auth codes, preserves human-readable error & exit code
+    // 1. Strips ANSI codes, redacts secrets/JWTs/codes inline, preserves error text & URLs
     let stderr = concat!(
-        "\x1b[31mError: invalid_grant: Token has been expired or revoked.\x1b[0m\n",
-        "Authorization: Bearer ya29.supersecretvalue\n",
-        "access_token=eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
-        "http://localhost:8080/callback?code=4/0Asecretcode123456\n",
+        "Welcome to Codex CLI\n",
+        "\x1b[31mError: invalid_grant (code=4/0Asecretcode123456) for Bearer ya29.supersecretvalue\x1b[0m\n",
         "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdef1234567890\n"
     );
     let msg = sanitize_login_error("", stderr, Some(1));
     assert_eq!(
         msg,
-        "Sign-in failed (exit 1): Error: invalid_grant: Token has been expired or revoked."
+        "Sign-in failed (exit 1): Error: invalid_grant (code=[redacted]) for Bearer [redacted]"
     );
     assert!(!msg.contains("ya29."));
     assert!(!msg.contains("eyJ"));
-    assert!(!msg.contains("code="));
+    assert!(!msg.contains("4/0Asecretcode123456"));
     assert!(!msg.contains("\x1b["));
 
-    // 2. Codex device-code disabled error appends helpful ChatGPT Settings hint
-    let codex_err = "Device code auth is not enabled for this workspace.";
+    // 2. Preserves long URLs (like ChatGPT settings links) instead of dropping the line + adds hint
+    let codex_err = "Device code auth is not enabled. Enable it at https://chatgpt.com/settings/security/device-code-auth-for-codex";
     let codex_msg = sanitize_login_error("", codex_err, Some(1));
-    assert!(codex_msg.contains("Sign-in failed (exit 1): Device code auth is not enabled"));
+    assert!(codex_msg.contains("https://chatgpt.com/settings/security/device-code-auth-for-codex"));
     assert!(codex_msg.contains("(Check ChatGPT Settings -> Security -> Device code auth for Codex)"));
 
     // 3. Empty output falls back cleanly with exit code
