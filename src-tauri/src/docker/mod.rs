@@ -208,10 +208,16 @@ pub fn sanitize_login_error(stdout: &str, stderr: &str, exit_code: Option<i32>) 
     let mut msg = match (exit_code, detail) {
         (Some(code), Some(d)) => format!("Sign-in failed (exit {code}): {d}"),
         (None, Some(d)) => format!("Sign-in failed: {d}"),
-        (Some(code), None) => format!("Sign-in failed (exit {code}). Please try again."),
-        (None, None) => {
-            "Sign-in did not succeed inside the isolated container. Please try again.".to_string()
-        }
+        (Some(code), None) => format!(
+            "Sign-in failed (exit {code}; stdout {}B, stderr {}B). Please try again.",
+            stdout.len(),
+            stderr.len()
+        ),
+        (None, None) => format!(
+            "Sign-in did not succeed inside the isolated container (stdout {}B, stderr {}B). Please try again.",
+            stdout.len(),
+            stderr.len()
+        ),
     };
 
     let lower_all = format!("{stderr}\n{stdout}").to_lowercase();
@@ -733,6 +739,10 @@ impl LoginSessionManager {
             stderr,
         } = pending;
 
+        // Keep stdin alive until child.wait() finishes so `docker exec -i` never tears down
+        // the attach stream before the CLI inside the container finishes reading the code.
+        let mut stdin_keepalive: Option<ChildStdin> = None;
+
         if provider_id == DEFAULT_PROVIDER_ID {
             let trimmed_code = auth_code.unwrap_or("").trim();
             if trimmed_code.is_empty() {
@@ -761,11 +771,20 @@ impl LoginSessionManager {
                 return Err("Login stdin pipe unavailable".to_string());
             };
 
-            let payload = format!("{trimmed_code}\n");
+            // If the user copied a bare URL-encoded Google code (e.g. `4%2F0A...`), decode `%2F` -> `/`
+            let normalized_code = if !trimmed_code.starts_with("http://")
+                && !trimmed_code.starts_with("https://")
+                && (trimmed_code.contains("%2F") || trimmed_code.contains("%2f"))
+            {
+                trimmed_code.replace("%2F", "/").replace("%2f", "/")
+            } else {
+                trimmed_code.to_string()
+            };
+
+            let payload = format!("{normalized_code}\n");
             let write_res = async {
                 stdin_pipe.write_all(payload.as_bytes()).await?;
                 stdin_pipe.flush().await?;
-                drop(stdin_pipe);
                 Ok::<(), std::io::Error>(())
             }
             .await;
@@ -778,6 +797,7 @@ impl LoginSessionManager {
                 }
                 return Err(format!("Failed sending authorization code to agy: {e}"));
             }
+            stdin_keepalive = Some(stdin_pipe);
         }
 
         let wait_limit = if provider_id == CODEX_PROVIDER_ID {
@@ -796,6 +816,7 @@ impl LoginSessionManager {
             };
             let (out_str, err_str, status_res) =
                 tokio::join!(stdout_fut, stderr_fut, child.wait());
+            drop(stdin_keepalive);
             status_res.map(|st| (st, out_str, err_str))
         })
         .await;
@@ -827,7 +848,16 @@ impl LoginSessionManager {
                 let _ =
                     cleanup_container_and_volume(docker_bin, &container_name, &volume_name).await;
             }
-            return Err(sanitize_login_error(&out_str, &err_str, status.code()));
+            let sanitized = sanitize_login_error(&out_str, &err_str, status.code());
+            eprintln!(
+                "[quota-monitor] container login failed (provider={}, exit={:?}, stdout={}B, stderr={}B): {}",
+                provider_id,
+                status.code(),
+                out_str.len(),
+                err_str.len(),
+                sanitized
+            );
+            return Err(sanitized);
         }
 
         // Verify signed-in account email

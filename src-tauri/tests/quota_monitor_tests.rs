@@ -984,14 +984,38 @@ fn sanitize_login_error_strips_ansi_redacts_secrets_and_adds_codex_hint() {
     assert!(codex_msg.contains("https://chatgpt.com/settings/security/device-code-auth-for-codex"));
     assert!(codex_msg.contains("(Check ChatGPT Settings -> Security -> Device code auth for Codex)"));
 
-    // 3. Empty output falls back cleanly with exit code
+    // 3. Empty output falls back cleanly with exit code and byte counts
     assert_eq!(
         sanitize_login_error("", "", Some(137)),
-        "Sign-in failed (exit 137). Please try again."
+        "Sign-in failed (exit 137; stdout 0B, stderr 0B). Please try again."
     );
     assert_eq!(
         sanitize_login_error("", "", None),
-        "Sign-in did not succeed inside the isolated container. Please try again."
+        "Sign-in did not succeed inside the isolated container (stdout 0B, stderr 0B). Please try again."
+    );
+}
+
+/// Live repro against local `quota-monitor-agy:latest` verifying `LoginSessionManager`
+/// surfaces the real sanitized CLI error detail and cleans up temporary container + volume.
+#[tokio::test]
+#[ignore]
+async fn live_docker_agy_login_error_detail() {
+    let docker_bin = quota_monitor_lib::docker::resolve_docker_binary(None).unwrap();
+    let mgr = quota_monitor_lib::docker::LoginSessionManager::new();
+    let started = mgr
+        .start_login(&docker_bin, "agy")
+        .await
+        .expect("start_login should succeed against quota-monitor-agy:latest");
+    println!("Started session: container={}, url_len={}", started.container_name, started.auth_url.len());
+
+    let err = mgr
+        .complete_login(&docker_bin, &started.session_id, Some("fake-code-12345"))
+        .await
+        .expect_err("fake code should fail with sanitized error detail");
+    println!("complete_login returned: {err}");
+    assert!(
+        err.contains("invalid_grant") || err.contains("token exchange failed"),
+        "Expected real agy stderr detail, got: {err}"
     );
 }
 
