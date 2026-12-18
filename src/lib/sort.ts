@@ -1,3 +1,4 @@
+import { partitionModelGroups } from "./modelGroups";
 import type { AccountDashboardView, AccountStatus } from "../types/quota";
 
 export type SortOption = "most_available" | "next_reset" | "name" | "provider";
@@ -13,10 +14,16 @@ export interface AccountQuotaMetrics {
 export function getAccountQuotaMetrics(
   view: AccountDashboardView,
 ): AccountQuotaMetrics {
+  const { primary } = partitionModelGroups(
+    view.account.provider_id,
+    view.model_groups,
+  );
+  const targetGroups = primary ? [primary] : view.model_groups;
+
   let min5h: number | null = null;
   let min7d: number | null = null;
 
-  for (const g of view.model_groups) {
+  for (const g of targetGroups) {
     if (g.five_hour_remaining_pct !== null) {
       min5h =
         min5h === null

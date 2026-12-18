@@ -15,9 +15,9 @@
         "label": "main",
         "title": "Quota Monitor",
         "width": 1080,
-        "height": 740,
+        "height": 820,
         "minWidth": 820,
-        "minHeight": 560,
+        "minHeight": 600,
         "resizable": true,
         "visible": true
       }

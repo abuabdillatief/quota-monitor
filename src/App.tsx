@@ -178,7 +178,7 @@ export function App() {
   return (
     <div className="flex min-h-screen flex-col bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
       <header className="sticky top-0 z-10 border-b border-zinc-200/80 bg-white/85 backdrop-blur-md dark:border-zinc-800/80 dark:bg-zinc-950/85">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-5 py-3">
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-5 py-2.5">
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-500/15 text-sky-600 ring-1 ring-sky-500/30 dark:text-sky-400">
               <Gauge className="h-4.5 w-4.5" />
@@ -250,7 +250,7 @@ export function App() {
         </div>
       </header>
 
-      <main className="mx-auto w-full max-w-6xl flex-1 space-y-4 px-5 py-5">
+      <main className="mx-auto w-full max-w-6xl flex-1 space-y-3 px-5 py-3.5">
         {dashboard?.summary.last_poll_error && (
           <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200">
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
@@ -431,7 +431,7 @@ export function App() {
                 </button>
               </div>
             ) : (
-              <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 {visibleAccounts.map((view) => (
                   <AccountCard
                     key={view.account.id}
